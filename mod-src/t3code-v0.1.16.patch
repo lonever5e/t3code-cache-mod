@@ -1,0 +1,3021 @@
+diff --git a/apps/web/src/components/ChatView.logic.ts b/apps/web/src/components/ChatView.logic.ts
+index 0e7f82fb..e082d668 100644
+--- a/apps/web/src/components/ChatView.logic.ts
++++ b/apps/web/src/components/ChatView.logic.ts
+@@ -518,7 +518,7 @@ export function buildLocalDraftThread(
+   return presentThreadShell(draftThread.environmentId, {
+     id: threadId,
+     projectId: draftThread.projectId,
+-    title: resolve(msg("New thread")),
++    title: draftThread.preservedTitle ?? resolve(msg("New thread")),
+     providerInstanceId: fallbackModelSelection.instanceId,
+     modelSelection: fallbackModelSelection,
+     runtimeMode: draftThread.runtimeMode,
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index 43b91ff6..2b8da999 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -88,6 +88,12 @@ import { threadCanStartHandoff } from "@t3tools/client-runtime/state/peerLinks";
+ import { canMoveThreadWorkspaceAtom } from "../state/threadWorkspace";
+ import { MissingWorkspaceWarning } from "./chat/ThreadWorkspaceDialog";
+ import { ChatBannerLane } from "./chat/ChatBannerLane";
++import {
++  buildNextVersionedThreadTitle,
++  countActiveThreadCompactions,
++  extractLatestTurnCacheSignals,
++} from "./chat/PromptCacheAdvisor.logic";
++import type { PromptCacheAdvisorSignal } from "./chat/PromptCacheAdvisor";
+ import * as Option from "effect/Option";
+ import * as Schema from "effect/Schema";
+ import {
+@@ -324,7 +330,9 @@ import {
+   usePrimaryEnvironment,
+ } from "../state/environments";
+ import {
++  readThreadShells,
+   resolveThreadDetailRef,
++  useAssistantMessageText,
+   useEnvironmentSupportsServerBrowser,
+   useProject,
+   useQuietThreadProjection,
+@@ -2888,6 +2896,7 @@ export default function ChatView(props: ChatViewProps) {
+     onOpenRelatedThreadStable,
+     sendStandaloneCommand,
+     setBranchMismatchDismissTick,
++    settleActiveThread,
+     showBranchMismatchBanner,
+     threadStatusLine,
+     shortcuts: threadLifecycleShortcuts,
+@@ -2994,6 +3003,61 @@ export default function ChatView(props: ChatViewProps) {
+     })
+       ? activeContextWindow.usedTokens
+       : null;
++  const promptCacheTurnSignals = extractLatestTurnCacheSignals(
++    serverProjection ? keptProviderTurns(serverProjection) : [],
++    activeProviderThread?.id,
++  );
++  const activeThreadCompactionCount = countActiveThreadCompactions(
++    serverVisibleTurnItems,
++    activeProviderThread?.id,
++  );
++  const latestAssistantItemId =
++    isServerThread && !isWorking
++      ? serverVisibleTurnItems.findLast(({ item }) => item.type === "assistant_message")?.item.id
++      : undefined;
++  const latestAssistantText = useAssistantMessageText(routeThreadDetailRef, latestAssistantItemId);
++  const promptCacheSignal: PromptCacheAdvisorSignal | null =
++    isServerThread && (activeContextWindow !== null || promptCacheTurnSignals.latestTurn !== null)
++      ? {
++          provider: selectedProvider,
++          providerLabel: selectedProviderEntry?.displayName ?? selectedProvider,
++          selectedModel: activeUsageModel,
++          contextWindow: activeContextWindow,
++          liveTokenUsage: activeThreadLiveTokenUsage,
++          latestTurn: promptCacheTurnSignals.latestTurn,
++          earlierPromptCacheTtlMs: promptCacheTurnSignals.earlierPromptCacheTtlMs,
++          compactionCount: activeThreadCompactionCount,
++          latestAssistantText,
++          isWorking,
++          pendingProviderSwitch: pendingHandoff !== null,
++          freshSessionPending,
++          supportsNativeCompact: manualCompactionProviderAvailable,
++        }
++      : null;
++  const handleSettleAndContinueInNewThreadStable = useStableCallback(
++    async (continuationPrompt: string) => {
++      if (!activeProjectRef) return;
++      const worktreePath = activeThread?.worktreePath ?? null;
++      const branch = activeThread?.branch ?? null;
++      const sourceTitle = activeThreadShell?.title ?? activeThread?.title ?? null;
++      const sameProjectTitles = readThreadShells()
++        .filter(
++          (shell) =>
++            shell.environmentId === activeProjectRef.environmentId &&
++            shell.projectId === activeProjectRef.projectId,
++        )
++        .map((shell) => shell.title);
++      const preservedTitle = buildNextVersionedThreadTitle(sourceTitle, sameProjectTitles);
++      await settleActiveThread();
++      await handleNewThread(activeProjectRef, {
++        branch,
++        worktreePath,
++        envMode: worktreePath !== null ? "worktree" : "local",
++        prompt: continuationPrompt,
++        ...(preservedTitle ? { preservedTitle } : {}),
++      });
++    },
++  );
+   const [fullHistoryThreadKeys, setFullHistoryThreadKeys] = useState<ReadonlySet<string>>(
+     () => new Set(),
+   );
+@@ -4386,6 +4450,15 @@ export default function ChatView(props: ChatViewProps) {
+                                     : composerBannerItems
+                                 }
+                                 resumeCompactionTokens={resumeCompactionTokens}
++                                promptCacheSignal={promptCacheSignal}
++                                onSettleAndContinueInNewThread={
++                                  isServerThread &&
++                                  !embedded &&
++                                  !poppedOut &&
++                                  activeProjectRef !== null
++                                    ? handleSettleAndContinueInNewThreadStable
++                                    : undefined
++                                }
+                                 keepFullHistory={keepFullHistory}
+                                 onToggleKeepFullHistory={toggleKeepFullHistoryStable}
+                                 sideChatAvailable={sideChat.available}
+@@ -4672,6 +4745,7 @@ export default function ChatView(props: ChatViewProps) {
+                     providers: providerStatuses,
+                     sources: serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES,
+                     contextWindow: activeContextWindow,
++                    cacheSignal: promptCacheSignal,
+                   }}
+                   taskList={detailsTaskList}
+                 />
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index 40a4e252..fe73d5ce 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -1,4 +1,5 @@
+ import { copySnapshot } from "./copySnapshot";
++import { PromptCacheAdvisorPill, type PromptCacheAdvisorSignal } from "./PromptCacheAdvisor";
+ import { VoiceInputSetup } from "./VoiceInputSetup";
+ import { useComposerTypingGuard } from "./useComposerTypingGuard";
+ import { insertAttachmentReferencesForDraft } from "./composerAttachmentReferences";
+@@ -490,6 +491,10 @@ export interface ChatComposerProps {
+   /** The Scroll to end button is showing just above the composer, where the level pill floats. */
+   scrollToEndShown?: boolean;
+   resumeCompactionTokens: number | null;
++  promptCacheSignal?: PromptCacheAdvisorSignal | null | undefined;
++  onSettleAndContinueInNewThread?:
++    | ((continuationPrompt: string) => Promise<void> | void)
++    | undefined;
+   keepFullHistory: boolean;
+   onToggleKeepFullHistory: () => void;
+   onUsageLimitsCommand?: (() => void) | undefined;
+@@ -4901,7 +4906,29 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+                     "hidden sm:flex",
+                 )}
+               >
+-                {composerAttachButton ? <div className="me-2">{composerAttachButton}</div> : null}
++                {composerAttachButton || props.promptCacheSignal ? (
++                  <div className="me-2 flex shrink-0 items-center gap-1.5">
++                    {composerAttachButton}
++                    {props.promptCacheSignal ? (
++                      <PromptCacheAdvisorPill
++                        signal={props.promptCacheSignal}
++                        onInsertPrompt={(text) => {
++                          const existing = promptRef.current.trim();
++                          const nextDraft =
++                            existing.length > 0 &&
++                            !existing.startsWith("/compact") &&
++                            !existing.includes("session-handoff") &&
++                            text !== "/compact"
++                              ? `${text}\n\nFocus / extra context:\n${existing}`
++                              : text;
++                          setPrompt(nextDraft);
++                          focusComposer();
++                        }}
++                        onSettleAndContinueInNewThread={props.onSettleAndContinueInNewThread}
++                      />
++                    ) : null}
++                  </div>
++                ) : null}
+                 <div
+                   data-chat-composer-actions="right"
+                   data-chat-composer-transition-actions="true"
+diff --git a/apps/web/src/components/chat/PromptCacheAdvisor.logic.test.ts b/apps/web/src/components/chat/PromptCacheAdvisor.logic.test.ts
+new file mode 100644
+index 00000000..5778e962
+--- /dev/null
++++ b/apps/web/src/components/chat/PromptCacheAdvisor.logic.test.ts
+@@ -0,0 +1,563 @@
++import { describe, expect, it } from "vite-plus/test";
++import {
++  buildNextVersionedThreadTitle,
++  classifyContextLoad,
++  countActiveThreadCompactions,
++  DEFAULT_CONTINUE_FROM_HANDOFF_PROMPT,
++  evaluatePromptCacheAdvisor,
++  extractHandoffContinuationPrompt,
++  extractLatestTurnCacheSignals,
++  formatCacheDurationShort,
++  resolveModelContextProfile,
++  type PromptCacheAdvisorInput,
++} from "./PromptCacheAdvisor.logic";
++
++const BASE_NOW = Date.parse("2026-12-13T10:30:00.000Z");
++
++function makeInput(overrides: Partial<PromptCacheAdvisorInput> = {}): PromptCacheAdvisorInput {
++  return {
++    provider: "claudeAgent",
++    providerLabel: "Claude",
++    selectedModel: "claude-opus-4-6",
++    contextWindow: {
++      usedTokens: 50_000,
++      totalProcessedTokens: null,
++      maxTokens: 200_000,
++      remainingTokens: 150_000,
++      usedPercentage: 25,
++      remainingPercentage: 75,
++      inputTokens: 48_000,
++      cachedInputTokens: 42_000,
++      outputTokens: 2_000,
++      reasoningOutputTokens: 0,
++      lastUsedTokens: null,
++      lastInputTokens: null,
++      lastCachedInputTokens: null,
++      lastOutputTokens: null,
++      lastReasoningOutputTokens: null,
++      toolUses: null,
++      durationMs: null,
++      compactsAutomatically: true,
++      autoCompactThreshold: 170_000,
++      cost: null,
++      updatedAt: "2026-12-13T10:28:00.000Z",
++    },
++    liveTokenUsage: {
++      usedTokens: 50_000,
++      maxTokens: 200_000,
++      inputTokens: 48_000,
++      cachedInputTokens: 42_000,
++      outputTokens: 2_000,
++      reasoningOutputTokens: 0,
++      promptCacheTtlMs: 3_600_000,
++      promptCacheExpiresAt: "2026-12-13T11:28:00.000Z",
++      updatedAt: "2026-12-13T10:28:00.000Z",
++    },
++    latestTurn: {
++      completedAt: "2026-12-13T10:28:00.000Z",
++      model: "claude-opus-4-6",
++      inputTokens: 48_000,
++      cachedInputTokens: 42_000,
++      promptCacheTtlMs: 3_600_000,
++      promptCacheExpiresAt: "2026-12-13T11:28:00.000Z",
++    },
++    earlierPromptCacheTtlMs: 3_600_000,
++    compactionCount: 0,
++    latestAssistantText: null,
++    isWorking: false,
++    pendingProviderSwitch: false,
++    freshSessionPending: false,
++    supportsNativeCompact: true,
++    nowMs: BASE_NOW,
++    ...overrides,
++  };
++}
++
++describe("PromptCacheAdvisor.logic", () => {
++  it("reports warm + keep_going for an active Claude session with exact server expiry", () => {
++    const res = evaluatePromptCacheAdvisor(makeInput());
++    expect(res.state).toBe("warm");
++    expect(res.confidence).toBe("exact");
++    expect(res.ttlSource).toBe("server_expires_at");
++    expect(res.modelProfile.id).toBe("claude_opus_200k");
++    expect(res.recommendation.kind).toBe("keep_going");
++    expect(res.lastCacheHitRatio).toBeCloseTo(42_000 / 48_000, 3);
++  });
++
++  it("uses model-specific thresholds for Opus (1M) vs Sonnet (1M) vs Astra vs Neon", () => {
++    const opus1m = resolveModelContextProfile({
++      model: "claude-opus-5-5",
++      provider: "claudeAgent",
++      maxTokens: 1_000_000,
++    });
++    const sonnet1m = resolveModelContextProfile({
++      model: "claude-sonnet-5-5",
++      provider: "claudeAgent",
++      maxTokens: 1_000_000,
++    });
++    const astra272 = resolveModelContextProfile({
++      model: "gpt-6.3-astra",
++      provider: "codex",
++      maxTokens: 272_000,
++    });
++    const astra1m = resolveModelContextProfile({
++      model: "gpt-6.3-astra",
++      provider: "codex",
++      maxTokens: 1_050_000,
++    });
++    const sol272 = resolveModelContextProfile({
++      model: "gpt-6.2-sol",
++      provider: "codex",
++      maxTokens: 272_000,
++    });
++    const neon = resolveModelContextProfile({
++      model: "gemini-4-neon",
++      provider: "antigravity",
++      maxTokens: 1_048_576,
++    });
++
++    expect(opus1m.smartMaxTokens).toBeGreaterThan(sonnet1m.smartMaxTokens);
++    expect(opus1m.maxCompactionsBeforeHandoff).toBe(2);
++    expect(astra272.maxCompactionsBeforeHandoff).toBe(4);
++    expect(astra1m.smartMaxTokens).toBe(250_000);
++    expect(astra272.compactAtTokens).toBeGreaterThan(sol272.compactAtTokens);
++    expect(neon.smartMaxTokens).toBe(200_000);
++    expect(neon.compactAtTokens).toBe(260_000);
++  });
++
++  it("keeps Gemini 4 Neon in Smart Zone at 120k-141k (13%) instead of firing red Cold Handoff", () => {
++    const warmNeon = evaluatePromptCacheAdvisor(
++      makeInput({
++        provider: "antigravity",
++        providerLabel: "Antigravity",
++        selectedModel: "gemini-4-neon",
++        liveTokenUsage: null,
++        contextWindow: {
++          ...makeInput().contextWindow!,
++          usedTokens: 141_000,
++          maxTokens: 1_048_576,
++          usedPercentage: 13.4,
++          autoCompactThreshold: null,
++          updatedAt: "2026-12-13T10:27:00.000Z",
++        },
++        latestTurn: {
++          completedAt: "2026-12-13T10:27:00.000Z",
++          model: "gemini-4-neon",
++          inputTokens: 140_000,
++          cachedInputTokens: 118_000,
++          promptCacheTtlMs: null,
++          promptCacheExpiresAt: null,
++        },
++        earlierPromptCacheTtlMs: null,
++        supportsNativeCompact: false,
++      }),
++    );
++
++    expect(warmNeon.state).toBe("warm");
++    expect(warmNeon.loadTier).toBe("smart");
++    expect(warmNeon.recommendation.kind).toBe("keep_going");
++
++    // Once Neon's 5m cache expires at 141k, show calm optional quota notice (not red handoff_cold)
++    const coldNeon = evaluatePromptCacheAdvisor(
++      makeInput({
++        provider: "antigravity",
++        providerLabel: "Antigravity",
++        selectedModel: "gemini-4-neon",
++        liveTokenUsage: null,
++        contextWindow: {
++          ...makeInput().contextWindow!,
++          usedTokens: 141_000,
++          maxTokens: 1_048_576,
++          usedPercentage: 13.4,
++          autoCompactThreshold: null,
++          updatedAt: "2026-12-13T10:18:00.000Z",
++        },
++        latestTurn: {
++          completedAt: "2026-12-13T10:18:00.000Z",
++          model: "gemini-4-neon",
++          inputTokens: 140_000,
++          cachedInputTokens: 118_000,
++          promptCacheTtlMs: null,
++          promptCacheExpiresAt: null,
++        },
++        earlierPromptCacheTtlMs: null,
++        supportsNativeCompact: false,
++      }),
++    );
++
++    expect(coldNeon.state).toBe("cold");
++    expect(coldNeon.loadTier).toBe("smart");
++    expect(coldNeon.recommendation.kind).toBe("handoff_optional");
++    expect(coldNeon.recommendation.suggestZeroColdRead).toBe(false);
++  });
++
++  it("escalates Claude Opus from compact_while_warm to handoff_after_compacts at 2 compactions", () => {
++    const opus55Turn = { ...makeInput().latestTurn!, model: "claude-opus-5-5" };
++    const firstCompact = evaluatePromptCacheAdvisor(
++      makeInput({
++        selectedModel: "claude-opus-5-5",
++        latestTurn: opus55Turn,
++        compactionCount: 1,
++        contextWindow: {
++          ...makeInput().contextWindow!,
++          usedTokens: 290_000,
++          maxTokens: 1_000_000,
++          usedPercentage: 29,
++          autoCompactThreshold: 400_000,
++        },
++      }),
++    );
++    expect(firstCompact.loadTier).toBe("heavy");
++    expect(firstCompact.compactionCapReached).toBe(false);
++    expect(firstCompact.recommendation.kind).toBe("compact_while_warm");
++    expect(firstCompact.recommendation.highlightCompact).toBe(true);
++
++    const afterTwoCompacts = evaluatePromptCacheAdvisor(
++      makeInput({
++        selectedModel: "claude-opus-5-5",
++        latestTurn: opus55Turn,
++        compactionCount: 2,
++        contextWindow: {
++          ...makeInput().contextWindow!,
++          usedTokens: 290_000,
++          maxTokens: 1_000_000,
++          usedPercentage: 29,
++          autoCompactThreshold: 400_000,
++        },
++      }),
++    );
++    expect(afterTwoCompacts.compactionCapReached).toBe(true);
++    expect(afterTwoCompacts.recommendation.kind).toBe("handoff_after_compacts");
++    expect(afterTwoCompacts.recommendation.highlightCompact).toBe(false);
++    expect(afterTwoCompacts.recommendation.highlightHandoff).toBe(true);
++  });
++
++  it("allows up to 4 compactions on Codex GPT-6 Astra before escalating to handoff", () => {
++    const threeCompacts = evaluatePromptCacheAdvisor(
++      makeInput({
++        provider: "codex",
++        providerLabel: "Codex",
++        selectedModel: "gpt-6.3-astra",
++        compactionCount: 3,
++        liveTokenUsage: null,
++        contextWindow: {
++          ...makeInput().contextWindow!,
++          usedTokens: 175_000,
++          maxTokens: 272_000,
++          usedPercentage: 64.3,
++          autoCompactThreshold: 244_800,
++          updatedAt: "2026-12-13T10:27:00.000Z",
++        },
++        latestTurn: {
++          completedAt: "2026-12-13T10:27:00.000Z",
++          model: "gpt-6.3-astra",
++          inputTokens: 175_000,
++          cachedInputTokens: 150_000,
++          promptCacheTtlMs: null,
++          promptCacheExpiresAt: null,
++        },
++        earlierPromptCacheTtlMs: null,
++        supportsNativeCompact: true,
++      }),
++    );
++    expect(threeCompacts.compactionCapReached).toBe(false);
++    expect(threeCompacts.recommendation.kind).toBe("compact_while_warm");
++
++    const fourCompacts = evaluatePromptCacheAdvisor(
++      makeInput({
++        provider: "codex",
++        providerLabel: "Codex",
++        selectedModel: "gpt-6.3-astra",
++        compactionCount: 4,
++        liveTokenUsage: null,
++        contextWindow: {
++          ...makeInput().contextWindow!,
++          usedTokens: 175_000,
++          maxTokens: 272_000,
++          usedPercentage: 64.3,
++          autoCompactThreshold: 244_800,
++          updatedAt: "2026-12-13T10:27:00.000Z",
++        },
++        latestTurn: {
++          completedAt: "2026-12-13T10:27:00.000Z",
++          model: "gpt-6.3-astra",
++          inputTokens: 175_000,
++          cachedInputTokens: 150_000,
++          promptCacheTtlMs: null,
++          promptCacheExpiresAt: null,
++        },
++        earlierPromptCacheTtlMs: null,
++        supportsNativeCompact: true,
++      }),
++    );
++    expect(fourCompacts.compactionCapReached).toBe(true);
++    expect(fourCompacts.recommendation.kind).toBe("handoff_after_compacts");
++  });
++
++  it("recommends compact_while_warm near autoCompactThreshold and warns expiring before TTL hits zero", () => {
++    const nearAutoCompact = evaluatePromptCacheAdvisor(
++      makeInput({
++        contextWindow: {
++          ...makeInput().contextWindow!,
++          usedTokens: 145_000,
++          usedPercentage: 72.5,
++        },
++      }),
++    );
++    expect(nearAutoCompact.loadTier).toBe("critical");
++    expect(nearAutoCompact.recommendation.kind).toBe("compact_while_warm");
++
++    const expiring = evaluatePromptCacheAdvisor(
++      makeInput({
++        contextWindow: {
++          ...makeInput().contextWindow!,
++          usedTokens: 150_000,
++          usedPercentage: 75,
++        },
++        liveTokenUsage: {
++          ...makeInput().liveTokenUsage!,
++          promptCacheExpiresAt: "2026-12-13T10:33:00.000Z", // 3 min left on 1h TTL (<5m lead)
++        },
++      }),
++    );
++    expect(expiring.state).toBe("expiring");
++    expect(expiring.recommendation.kind).toBe("handoff_before_expiry");
++    expect(expiring.recommendation.highlightHandoff).toBe(true);
++  });
++
++  it("recommends handoff_cold and zero-cold-read option when cold + heavy context", () => {
++    const res = evaluatePromptCacheAdvisor(
++      makeInput({
++        contextWindow: {
++          ...makeInput().contextWindow!,
++          usedTokens: 156_000,
++          usedPercentage: 78,
++        },
++        liveTokenUsage: {
++          ...makeInput().liveTokenUsage!,
++          promptCacheExpiresAt: "2026-12-13T10:15:00.000Z", // expired 15m ago
++        },
++      }),
++    );
++    expect(res.state).toBe("cold");
++    expect(res.recommendation.kind).toBe("handoff_cold");
++    expect(res.recommendation.highlightCompact).toBe(false);
++    expect(res.recommendation.highlightHandoff).toBe(true);
++    expect(res.recommendation.suggestZeroColdRead).toBe(true);
++  });
++
++  it("recommends keep_going when cold but context is light", () => {
++    const res = evaluatePromptCacheAdvisor(
++      makeInput({
++        contextWindow: {
++          ...makeInput().contextWindow!,
++          usedTokens: 18_000,
++          usedPercentage: 9,
++        },
++        liveTokenUsage: {
++          ...makeInput().liveTokenUsage!,
++          usedTokens: 18_000,
++          promptCacheExpiresAt: "2026-12-13T10:15:00.000Z",
++        },
++      }),
++    );
++    expect(res.state).toBe("cold");
++    expect(res.loadTier).toBe("light");
++    expect(res.recommendation.kind).toBe("keep_going");
++  });
++
++  it("handles Antigravity turns where tokenUsage is null and flags heavy Neon context at 270k", () => {
++    const signals = extractLatestTurnCacheSignals(
++      [
++        {
++          providerThreadId: "pt-1" as never,
++          ordinal: 1,
++          status: "completed",
++          completedAt: "2026-12-13T10:27:00.000Z" as never,
++          startedAt: "2026-12-13T10:26:30.000Z" as never,
++          model: "gemini-4-neon-medium",
++          tokenUsage: undefined,
++          turnTokenUsage: {
++            inputTokens: 74_166,
++            cachedInputTokens: 62_063,
++            cacheCreationTokens: 0,
++            outputTokens: 2_071,
++            reasoningTokens: 1_175,
++            models: ["gemini-4-neon-medium"],
++            usageScope: "main_agent",
++            usageStatus: "complete",
++            hasSubagents: false,
++          } as never,
++        },
++      ],
++      "pt-1",
++    );
++
++    const res = evaluatePromptCacheAdvisor(
++      makeInput({
++        provider: "antigravity",
++        providerLabel: "Antigravity",
++        selectedModel: "gemini-4-neon",
++        liveTokenUsage: null,
++        contextWindow: {
++          ...makeInput().contextWindow!,
++          usedTokens: 270_000,
++          maxTokens: 1_048_576,
++          usedPercentage: 25.7,
++          autoCompactThreshold: null,
++          updatedAt: "2026-12-13T10:27:00.000Z",
++        },
++        latestTurn: signals.latestTurn,
++        earlierPromptCacheTtlMs: signals.earlierPromptCacheTtlMs,
++        supportsNativeCompact: false,
++      }),
++    );
++
++    expect(res.state).toBe("warm");
++    expect(res.confidence).toBe("estimated");
++    expect(res.loadTier).toBe("heavy");
++    expect(res.lastCacheHitRatio).toBeCloseTo(62_063 / 74_166, 3);
++    expect(res.recommendation.kind).toBe("handoff_before_expiry");
++  });
++
++  it("counts only completed compactions belonging to the active provider thread", () => {
++    const count = countActiveThreadCompactions(
++      [
++        { item: { type: "compaction", status: "completed", providerThreadId: "pt-1" } },
++        { item: { type: "compaction", status: "failed", providerThreadId: "pt-1" } },
++        { item: { type: "compaction", status: "completed", providerThreadId: "pt-old" } },
++        { item: { type: "compaction", status: "completed", providerThreadId: "pt-1" } },
++        { item: { type: "assistant_message", status: "completed", providerThreadId: "pt-1" } },
++      ],
++      "pt-1",
++    );
++    expect(count).toBe(2);
++  });
++
++  it("extracts generated session-handoff Continuation Prompts and sets handoffReady", () => {
++    const assistantReply = [
++      "Wrote `.handoff/2026-12-13-1230-auth-fix.md` and `.handoff/LATEST.md`.",
++      "",
++      "```text",
++      "Continue this task from the handoff at `.handoff/LATEST.md`.",
++      "",
++      "1. Read `.handoff/LATEST.md` in full and verify `git status --short` matches.",
++      '2. Read only the files listed under "Files to Read First" before making edits.',
++      "3. Respect all Hard Guardrails (especially: do not modify public API contracts).",
++      "4. Immediate next step: update token validation in src/auth.ts.",
++      "```",
++    ].join("\n");
++
++    const extracted = extractHandoffContinuationPrompt(assistantReply);
++    expect(extracted.detected).toBe(true);
++    expect(extracted.prompt).toContain("Continue this task from the handoff");
++
++    // Ignores placeholder template text
++    const templateOnly = [
++      "```text",
++      "Continue this task from the handoff at `<path/to/.handoff/LATEST.md>`.",
++      "3. Respect all Hard Guardrails (especially: <echo #1 critical guardrail here>).",
++      "```",
++    ].join("\n");
++    expect(extractHandoffContinuationPrompt(templateOnly).detected).toBe(false);
++    expect(extractHandoffContinuationPrompt("Normal assistant message").prompt).toBe(
++      DEFAULT_CONTINUE_FROM_HANDOFF_PROMPT,
++    );
++
++    const res = evaluatePromptCacheAdvisor(
++      makeInput({
++        latestAssistantText: assistantReply,
++      }),
++    );
++    expect(res.handoffReady).toBe(true);
++    expect(res.recommendation.kind).toBe("handoff_ready");
++    expect(res.continuationPrompt).toBe(extracted.prompt);
++  });
++
++  it("flags invalidated cache when switching providers or models", () => {
++    const res = evaluatePromptCacheAdvisor(
++      makeInput({
++        pendingProviderSwitch: true,
++        contextWindow: {
++          ...makeInput().contextWindow!,
++          usedTokens: 90_000,
++          usedPercentage: 45,
++        },
++      }),
++    );
++    expect(res.state).toBe("invalidated");
++    expect(res.invalidationReason).toBe("provider_switch");
++    expect(res.recommendation.kind).toBe("handoff_on_switch");
++  });
++
++  it("classifies context load according to the supplied model profile", () => {
++    const neon = resolveModelContextProfile({
++      model: "gemini-4-neon",
++      provider: "antigravity",
++      maxTokens: 1_048_576,
++    });
++    expect(
++      classifyContextLoad({
++        usedTokens: 120_000,
++        usedPercentage: 11.4,
++        autoCompactThreshold: null,
++        profile: neon,
++      }),
++    ).toBe("smart");
++    expect(
++      classifyContextLoad({
++        usedTokens: 210_000,
++        usedPercentage: 20,
++        autoCompactThreshold: null,
++        profile: neon,
++      }),
++    ).toBe("watch");
++    expect(
++      classifyContextLoad({
++        usedTokens: 270_000,
++        usedPercentage: 25.7,
++        autoCompactThreshold: null,
++        profile: neon,
++      }),
++    ).toBe("heavy");
++    expect(
++      classifyContextLoad({
++        usedTokens: 390_000,
++        usedPercentage: 37.2,
++        autoCompactThreshold: null,
++        profile: neon,
++      }),
++    ).toBe("critical");
++  });
++
++  it("formats durations concisely", () => {
++    expect(formatCacheDurationShort(45_000)).toBe("45s");
++    expect(formatCacheDurationShort(258_000)).toBe("4m 18s");
++    expect(formatCacheDurationShort(900_000)).toBe("15m");
++    expect(formatCacheDurationShort(4_200_000)).toBe("1h 10m");
++  });
++
++  it("preserves thread title prefix with unique incrementing version suffix", () => {
++    expect(buildNextVersionedThreadTitle("Fix OAuth refresh race")).toBe(
++      "Fix OAuth refresh race (v2)",
++    );
++    expect(buildNextVersionedThreadTitle("Fix OAuth refresh race (v2)")).toBe(
++      "Fix OAuth refresh race (v3)",
++    );
++    // Avoids colliding with existing versions in the same project
++    expect(
++      buildNextVersionedThreadTitle("Fix OAuth refresh race", [
++        "Fix OAuth refresh race",
++        "Fix OAuth refresh race (v2)",
++        "Fix OAuth refresh race (v3)",
++      ]),
++    ).toBe("Fix OAuth refresh race (v4)");
++    // Preserves legitimate version strings inside the prefix itself
++    expect(buildNextVersionedThreadTitle("Add OAuth v2 flow")).toBe("Add OAuth v2 flow (v2)");
++    expect(buildNextVersionedThreadTitle("Add OAuth v2 flow (v2)")).toBe("Add OAuth v2 flow (v3)");
++    // Does not version untitled placeholder threads
++    expect(buildNextVersionedThreadTitle("New thread")).toBeNull();
++    expect(buildNextVersionedThreadTitle("   ")).toBeNull();
++    expect(buildNextVersionedThreadTitle(null)).toBeNull();
++  });
++});
+diff --git a/apps/web/src/components/chat/PromptCacheAdvisor.logic.ts b/apps/web/src/components/chat/PromptCacheAdvisor.logic.ts
+new file mode 100644
+index 00000000..b61e5d44
+--- /dev/null
++++ b/apps/web/src/components/chat/PromptCacheAdvisor.logic.ts
+@@ -0,0 +1,980 @@
++import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
++import type {
++  OrchestrationV2ProviderTurn,
++  OrchestrationV2ProviderTurnTokenUsage,
++  ProviderDriverKind,
++} from "@t3tools/contracts";
++
++export type CacheWarmthState =
++  | "none"
++  | "fresh"
++  | "working"
++  | "invalidated"
++  | "warm"
++  | "expiring"
++  | "cold";
++
++export type CacheConfidence = "exact" | "estimated";
++
++export type ContextLoadTier = "light" | "smart" | "watch" | "heavy" | "critical";
++
++export type AdvisorRecommendationKind =
++  | "none"
++  | "keep_going"
++  | "compact_while_warm"
++  | "handoff_after_compacts"
++  | "handoff_before_expiry"
++  | "handoff_cold"
++  | "handoff_optional"
++  | "handoff_on_switch"
++  | "handoff_ready";
++
++export type ModelContextProfileId =
++  | "gpt6_astra_1m"
++  | "gpt6_astra_272k"
++  | "gpt6_sol_1m"
++  | "gpt6_sol_272k"
++  | "gpt6_terra_1m"
++  | "gpt6_terra_272k"
++  | "codex_1m"
++  | "codex_272k"
++  | "claude_opus_1m"
++  | "claude_opus_200k"
++  | "claude_sonnet_1m"
++  | "claude_sonnet_200k"
++  | "gemini4_carbon"
++  | "gemini4_neon"
++  | "gemini4_hydrogen"
++  | "gemini_flash"
++  | "fast_1m"
++  | "fast_200k"
++  | "default_1m"
++  | "default_200k";
++
++export interface ModelContextProfile {
++  readonly id: ModelContextProfileId;
++  /** Below this token count, cold-cache rebuild cost is tiny -> safe to keep going. */
++  readonly coldQuotaWarnTokens: number;
++  /** Upper bound of peak reasoning quality ("Smart Zone") for this model. */
++  readonly smartMaxTokens: number;
++  /** Token count where /compact (or warm Handoff on Antigravity) becomes recommended. */
++  readonly compactAtTokens: number;
++  /** Token count where context rot / auto-compact cliff makes Handoff strongly preferred. */
++  readonly handoffAtTokens: number;
++  /** Max /compact passes before recommending a clean Session Handoff instead of compacting again. */
++  readonly maxCompactionsBeforeHandoff: number;
++  /** Whether this profile assumes a >=500k context window. */
++  readonly isLargeWindow: boolean;
++}
++
++export interface PromptCacheTurnSummary {
++  readonly completedAt: string | null;
++  readonly model: string | null;
++  readonly inputTokens: number | null;
++  readonly cachedInputTokens: number | null;
++  readonly promptCacheTtlMs: number | null;
++  readonly promptCacheExpiresAt: string | null;
++}
++
++export interface ExtractedHandoffContinuation {
++  readonly detected: boolean;
++  readonly prompt: string;
++}
++
++export interface PromptCacheAdvisorInput {
++  readonly provider: ProviderDriverKind | string | null;
++  readonly providerLabel: string;
++  readonly selectedModel: string | null;
++  readonly contextWindow: ContextWindowSnapshot | null;
++  readonly liveTokenUsage: OrchestrationV2ProviderTurnTokenUsage | null;
++  readonly latestTurn: PromptCacheTurnSummary | null;
++  readonly earlierPromptCacheTtlMs: number | null;
++  /** Completed compaction count on the active provider thread. */
++  readonly compactionCount?: number | undefined;
++  /** Latest assistant message text (populated when idle) to detect generated handoff replies. */
++  readonly latestAssistantText?: string | null | undefined;
++  readonly isWorking: boolean;
++  readonly pendingProviderSwitch: boolean;
++  readonly freshSessionPending: boolean;
++  readonly supportsNativeCompact: boolean;
++  readonly ttlOverrideMs?: number | null;
++  readonly nowMs: number;
++}
++
++export interface PromptCacheAdvisorResult {
++  readonly state: CacheWarmthState;
++  readonly confidence: CacheConfidence;
++  readonly ttlMs: number;
++  readonly ttlSource: "server_expires_at" | "server_ttl" | "user_override" | "provider_default";
++  readonly lastActivityMs: number | null;
++  readonly expiresAtMs: number | null;
++  readonly remainingMs: number | null;
++  readonly elapsedMs: number | null;
++  readonly usedTokens: number;
++  readonly maxTokens: number | null;
++  readonly usedPercentage: number | null;
++  readonly autoCompactThreshold: number | null;
++  readonly lastCacheHitRatio: number | null;
++  readonly lastCachedInputTokens: number | null;
++  readonly lastInputTokens: number | null;
++  readonly modelProfile: ModelContextProfile;
++  readonly compactionCount: number;
++  readonly compactionCapReached: boolean;
++  readonly loadTier: ContextLoadTier;
++  readonly invalidationReason: "provider_switch" | "model_switch" | null;
++  readonly handoffReady: boolean;
++  readonly continuationPrompt: string;
++  readonly recommendation: {
++    readonly kind: AdvisorRecommendationKind;
++    readonly highlightCompact: boolean;
++    readonly highlightHandoff: boolean;
++    readonly suggestZeroColdRead: boolean;
++  };
++}
++
++export interface ProviderTtlPreset {
++  readonly id: string;
++  readonly minutes: number;
++  readonly ms: number;
++  readonly hintKind?: "api" | "subscription";
++}
++
++const MINUTE_MS = 60_000;
++const HOUR_MS = 60 * MINUTE_MS;
++
++export const PROVIDER_TTL_PRESETS: Record<string, ReadonlyArray<ProviderTtlPreset>> = {
++  claudeAgent: [
++    { id: "5m-api", minutes: 5, ms: 5 * MINUTE_MS, hintKind: "api" },
++    { id: "1h-sub", minutes: 60, ms: HOUR_MS, hintKind: "subscription" },
++  ],
++  codex: [
++    { id: "5m", minutes: 5, ms: 5 * MINUTE_MS },
++    { id: "10m", minutes: 10, ms: 10 * MINUTE_MS },
++    { id: "30m", minutes: 30, ms: 30 * MINUTE_MS },
++    { id: "1h", minutes: 60, ms: HOUR_MS },
++    { id: "24h", minutes: 24 * 60, ms: 24 * HOUR_MS },
++  ],
++  antigravity: [
++    { id: "5m", minutes: 5, ms: 5 * MINUTE_MS },
++    { id: "15m", minutes: 15, ms: 15 * MINUTE_MS },
++    { id: "1h", minutes: 60, ms: HOUR_MS },
++  ],
++};
++
++export const DEFAULT_TTL_PRESETS: ReadonlyArray<ProviderTtlPreset> = [
++  { id: "5m", minutes: 5, ms: 5 * MINUTE_MS },
++  { id: "15m", minutes: 15, ms: 15 * MINUTE_MS },
++  { id: "1h", minutes: 60, ms: HOUR_MS },
++];
++
++export const HANDOFF_SKILL_PROMPT =
++  "Use the session-handoff skill to generate a detailed, lossless handoff document in .handoff/LATEST.md and give me a copy-paste continuation prompt for a new session.";
++
++export const ZERO_COLD_READ_HANDOFF_PROMPT =
++  "Use the session-handoff skill in Cold-Start mode (--from-git) to inspect our current git status, diff, recent commits, and any existing .handoff/ files, write a clean .handoff/LATEST.md summary, and outline our next step.";
++
++export const DEFAULT_CONTINUE_FROM_HANDOFF_PROMPT =
++  "Continue this task from the handoff at `.handoff/LATEST.md`.\n\n" +
++  "1. Read `.handoff/LATEST.md` in full and verify `git status --short` matches the recorded state.\n" +
++  '2. Read only the files listed under "Files to Read First" before making edits.\n' +
++  "3. Respect all Hard Guardrails and Decisions Locked, and do not retry Rejected Approaches.\n" +
++  "4. Proceed directly to Step 1 of Strictly Sequential Next Steps (or ask if a blocking open question remains).";
++
++/**
++ * Resolves model-specific Smart Zone, Compact, Handoff, Cold-Quota, and Compaction-Cap
++ * thresholds based on 2026 long-context (MRCR v2 / GraphWalks) and harness compaction behavior.
++ */
++export function resolveModelContextProfile(input: {
++  readonly model: string | null | undefined;
++  readonly provider: string | null | undefined;
++  readonly maxTokens: number | null | undefined;
++}): ModelContextProfile {
++  const model = (input.model ?? "").trim().toLowerCase();
++  const provider = (input.provider ?? "").trim().toLowerCase();
++  const maxTokens = input.maxTokens ?? null;
++  const hasExplicit1mTag = /\[1m\]|-1m\b|1m\b/.test(model);
++  const isLargeWindow =
++    hasExplicit1mTag ||
++    (maxTokens !== null
++      ? maxTokens >= 500_000
++      : provider === "antigravity" || /gemini/.test(model));
++
++  // OpenAI GPT-6 Astra (highest MRCR v2 recall + Codex server-side encrypted compaction)
++  if (/astra/.test(model)) {
++    return isLargeWindow
++      ? {
++          id: "gpt6_astra_1m",
++          coldQuotaWarnTokens: 120_000,
++          smartMaxTokens: 250_000,
++          compactAtTokens: 320_000,
++          handoffAtTokens: 480_000,
++          maxCompactionsBeforeHandoff: 4,
++          isLargeWindow: true,
++        }
++      : {
++          id: "gpt6_astra_272k",
++          coldQuotaWarnTokens: 80_000,
++          smartMaxTokens: 130_000,
++          compactAtTokens: 165_000,
++          handoffAtTokens: 215_000,
++          maxCompactionsBeforeHandoff: 4,
++          isLargeWindow: false,
++        };
++  }
++
++  // Google Gemini 4 Carbon (deep long-horizon flagship, 1M unified context)
++  if (/carbon/.test(model)) {
++    return {
++      id: "gemini4_carbon",
++      coldQuotaWarnTokens: 100_000,
++      smartMaxTokens: 250_000,
++      compactAtTokens: 320_000,
++      handoffAtTokens: 450_000,
++      maxCompactionsBeforeHandoff: 2,
++      isLargeWindow: true,
++    };
++  }
++
++  // Google Gemini 4 Neon (balanced coding flagship, 1M unified context, GraphWalks 95.2%)
++  if (/neon/.test(model)) {
++    return {
++      id: "gemini4_neon",
++      coldQuotaWarnTokens: 80_000,
++      smartMaxTokens: 200_000,
++      compactAtTokens: 260_000,
++      handoffAtTokens: 380_000,
++      maxCompactionsBeforeHandoff: 2,
++      isLargeWindow: true,
++    };
++  }
++
++  // Google Gemini 4 Hydrogen / Flash (high-velocity worker tier)
++  if (/hydrogen|flash/.test(model)) {
++    return {
++      id: /hydrogen/.test(model) ? "gemini4_hydrogen" : "gemini_flash",
++      coldQuotaWarnTokens: 65_000,
++      smartMaxTokens: 120_000,
++      compactAtTokens: 180_000,
++      handoffAtTokens: 260_000,
++      maxCompactionsBeforeHandoff: 2,
++      isLargeWindow: true,
++    };
++  }
++
++  // Anthropic Claude Opus (5.5 / 4.8 / 4.7 / 4.6 — 2-compact summary drift cap)
++  if (/opus/.test(model)) {
++    return isLargeWindow
++      ? {
++          id: "claude_opus_1m",
++          coldQuotaWarnTokens: 100_000,
++          smartMaxTokens: 200_000,
++          compactAtTokens: 280_000,
++          handoffAtTokens: 380_000,
++          maxCompactionsBeforeHandoff: 2,
++          isLargeWindow: true,
++        }
++      : {
++          id: "claude_opus_200k",
++          coldQuotaWarnTokens: 50_000,
++          smartMaxTokens: 80_000,
++          compactAtTokens: 120_000,
++          handoffAtTokens: 155_000,
++          maxCompactionsBeforeHandoff: 2,
++          isLargeWindow: false,
++        };
++  }
++
++  // Anthropic Claude Sonnet (5.5 / 4.7 / 4.6 — tighter effective attention floor than Opus)
++  if (/sonnet/.test(model)) {
++    return isLargeWindow
++      ? {
++          id: "claude_sonnet_1m",
++          coldQuotaWarnTokens: 85_000,
++          smartMaxTokens: 150_000,
++          compactAtTokens: 220_000,
++          handoffAtTokens: 320_000,
++          maxCompactionsBeforeHandoff: 2,
++          isLargeWindow: true,
++        }
++      : {
++          id: "claude_sonnet_200k",
++          coldQuotaWarnTokens: 45_000,
++          smartMaxTokens: 70_000,
++          compactAtTokens: 105_000,
++          handoffAtTokens: 145_000,
++          maxCompactionsBeforeHandoff: 2,
++          isLargeWindow: false,
++        };
++  }
++
++  // Lightweight / fast models (Claude Haiku, GPT mini / nano)
++  if (/haiku|mini|nano/.test(model)) {
++    return isLargeWindow
++      ? {
++          id: "fast_1m",
++          coldQuotaWarnTokens: 60_000,
++          smartMaxTokens: 100_000,
++          compactAtTokens: 160_000,
++          handoffAtTokens: 240_000,
++          maxCompactionsBeforeHandoff: 1,
++          isLargeWindow: true,
++        }
++      : {
++          id: "fast_200k",
++          coldQuotaWarnTokens: 40_000,
++          smartMaxTokens: 60_000,
++          compactAtTokens: 95_000,
++          handoffAtTokens: 130_000,
++          maxCompactionsBeforeHandoff: 1,
++          isLargeWindow: false,
++        };
++  }
++
++  // OpenAI GPT-6 Sol / Terra & GPT-5.x Codex (Codex encrypted compaction, tighter MRCR than Astra)
++  if (/sol|terra|gpt-6|gpt-5|codex/.test(model) || provider === "codex") {
++    const id: ModelContextProfileId = /sol/.test(model)
++      ? isLargeWindow
++        ? "gpt6_sol_1m"
++        : "gpt6_sol_272k"
++      : /terra/.test(model)
++        ? isLargeWindow
++          ? "gpt6_terra_1m"
++          : "gpt6_terra_272k"
++        : isLargeWindow
++          ? "codex_1m"
++          : "codex_272k";
++    return isLargeWindow
++      ? {
++          id,
++          coldQuotaWarnTokens: 100_000,
++          smartMaxTokens: 180_000,
++          compactAtTokens: 250_000,
++          handoffAtTokens: 380_000,
++          maxCompactionsBeforeHandoff: 3,
++          isLargeWindow: true,
++        }
++      : {
++          id,
++          coldQuotaWarnTokens: 70_000,
++          smartMaxTokens: 110_000,
++          compactAtTokens: 145_000,
++          handoffAtTokens: 195_000,
++          maxCompactionsBeforeHandoff: 3,
++          isLargeWindow: false,
++        };
++  }
++
++  // Generic fallback scaled by context window size
++  return isLargeWindow
++    ? {
++        id: "default_1m",
++        coldQuotaWarnTokens: 80_000,
++        smartMaxTokens: 160_000,
++        compactAtTokens: 240_000,
++        handoffAtTokens: 350_000,
++        maxCompactionsBeforeHandoff: 2,
++        isLargeWindow: true,
++      }
++    : {
++        id: "default_200k",
++        coldQuotaWarnTokens: 45_000,
++        smartMaxTokens: 75_000,
++        compactAtTokens: 110_000,
++        handoffAtTokens: 150_000,
++        maxCompactionsBeforeHandoff: 2,
++        isLargeWindow: false,
++      };
++}
++
++export function defaultPromptCacheTtlMs(provider: string | null): number {
++  switch (provider) {
++    case "claudeAgent":
++      // Claude Pro/Max subscriptions report 1h TTL explicitly on cache writes;
++      // fall back to conservative 5m only when server hasn't reported a TTL yet.
++      return 5 * MINUTE_MS;
++    case "codex":
++      // OpenAI in-memory cache stays warm ~5-10m under load (up to ~30m-1h off-peak).
++      return 10 * MINUTE_MS;
++    case "antigravity":
++      // Gemini implicit caching minimum guaranteed TTL is 5 minutes.
++      return 5 * MINUTE_MS;
++    default:
++      return 5 * MINUTE_MS;
++  }
++}
++
++export function expiringLeadMsForTtl(ttlMs: number): number {
++  if (ttlMs >= 30 * MINUTE_MS) return 5 * MINUTE_MS;
++  if (ttlMs >= 10 * MINUTE_MS) return 2 * MINUTE_MS;
++  return 90_000;
++}
++
++export function presetsForProvider(provider: string | null): ReadonlyArray<ProviderTtlPreset> {
++  if (provider && provider in PROVIDER_TTL_PRESETS) {
++    return PROVIDER_TTL_PRESETS[provider]!;
++  }
++  return DEFAULT_TTL_PRESETS;
++}
++
++function parseTimestampMs(value: string | null | undefined): number | null {
++  if (!value) return null;
++  const parsed = Date.parse(value);
++  return Number.isFinite(parsed) ? parsed : null;
++}
++
++/**
++ * Extracts the latest completed/usable turn summary and any prior explicit promptCacheTtlMs
++ * on the active provider thread. Reading both `tokenUsage` and `turnTokenUsage` ensures
++ * providers like Antigravity (which populate `turnTokenUsage` while leaving `tokenUsage` null)
++ * still expose exact cache hit counts and turn completion timestamps.
++ */
++export function extractLatestTurnCacheSignals(
++  turns: ReadonlyArray<
++    Pick<
++      OrchestrationV2ProviderTurn,
++      | "providerThreadId"
++      | "ordinal"
++      | "status"
++      | "completedAt"
++      | "startedAt"
++      | "model"
++      | "tokenUsage"
++      | "turnTokenUsage"
++    >
++  >,
++  activeProviderThreadId: string | null | undefined,
++): {
++  readonly latestTurn: PromptCacheTurnSummary | null;
++  readonly earlierPromptCacheTtlMs: number | null;
++} {
++  let latestTurn: PromptCacheTurnSummary | null = null;
++  let latestOrder = -Infinity;
++  let earlierPromptCacheTtlMs: number | null = null;
++  let earlierTtlOrder = -Infinity;
++
++  for (const turn of turns) {
++    if (activeProviderThreadId != null && turn.providerThreadId !== activeProviderThreadId) {
++      continue;
++    }
++
++    const ttl = turn.tokenUsage?.promptCacheTtlMs ?? null;
++    if (ttl !== null && ttl > 0 && turn.ordinal >= earlierTtlOrder) {
++      earlierPromptCacheTtlMs = ttl;
++      earlierTtlOrder = turn.ordinal;
++    }
++
++    const completedAt =
++      turn.completedAt != null ? String(turn.completedAt) : (turn.tokenUsage?.updatedAt ?? null);
++    if (
++      completedAt === null &&
++      turn.tokenUsage === undefined &&
++      turn.turnTokenUsage === undefined
++    ) {
++      continue;
++    }
++
++    if (turn.ordinal >= latestOrder) {
++      latestOrder = turn.ordinal;
++      latestTurn = {
++        completedAt,
++        model: turn.model ?? null,
++        inputTokens: turn.tokenUsage?.inputTokens ?? turn.turnTokenUsage?.inputTokens ?? null,
++        cachedInputTokens:
++          turn.tokenUsage?.cachedInputTokens ?? turn.turnTokenUsage?.cachedInputTokens ?? null,
++        promptCacheTtlMs: turn.tokenUsage?.promptCacheTtlMs ?? null,
++        promptCacheExpiresAt: turn.tokenUsage?.promptCacheExpiresAt ?? null,
++      };
++    }
++  }
++
++  return { latestTurn, earlierPromptCacheTtlMs };
++}
++
++/** Counts completed compactions on the active provider thread so the advisor tracks summary drift. */
++export function countActiveThreadCompactions(
++  entries: ReadonlyArray<{
++    readonly item: {
++      readonly type: string;
++      readonly status?: string | undefined;
++      readonly providerThreadId?: string | null | undefined;
++    };
++  }>,
++  activeProviderThreadId: string | null | undefined,
++): number {
++  let count = 0;
++  for (const { item } of entries) {
++    if (item.type !== "compaction" || item.status !== "completed") continue;
++    if (
++      activeProviderThreadId != null &&
++      item.providerThreadId != null &&
++      item.providerThreadId !== activeProviderThreadId
++    ) {
++      continue;
++    }
++    count += 1;
++  }
++  return count;
++}
++
++const FENCED_CODE_BLOCK_REGEX = /```(?:text|txt|markdown|md|prompt)?[ \t]*\r?\n([\s\S]*?)```/gi;
++const CONTINUATION_TEMPLATE_PLACEHOLDER_REGEX =
++  /<path\/to\/\.handoff|<echo #1 critical guardrail|<1-sentence concrete/i;
++
++/**
++ * Extracts a ready-to-paste Continuation Prompt from the latest assistant reply if it looks like
++ * a completed `session-handoff` output; otherwise returns a clean `.handoff/LATEST.md` fallback.
++ */
++export function extractHandoffContinuationPrompt(
++  latestAssistantText: string | null | undefined,
++): ExtractedHandoffContinuation {
++  if (!latestAssistantText || latestAssistantText.trim().length === 0) {
++    return { detected: false, prompt: DEFAULT_CONTINUE_FROM_HANDOFF_PROMPT };
++  }
++
++  let matchedPrompt: string | null = null;
++  for (const match of latestAssistantText.matchAll(FENCED_CODE_BLOCK_REGEX)) {
++    const body = (match[1] ?? "").trim();
++    if (body.length < 40 || body.length > 6_000) continue;
++    if (CONTINUATION_TEMPLATE_PLACEHOLDER_REGEX.test(body)) continue;
++
++    const startsLikeContinuation = /^(?:continue|resume)\b[\s\S]{0,160}(?:\.handoff|handoff)/i.test(
++      body,
++    );
++    const hasHandoffFileAnchor = /\.handoff\/[^\s`"')]+/i.test(body);
++    const hasProtocolCues =
++      /files to read first|hard guardrails|decisions locked|strictly sequential next steps|git status/i.test(
++        body,
++      );
++
++    if (startsLikeContinuation || (hasHandoffFileAnchor && hasProtocolCues)) {
++      // Prefer the last matching block since the Continuation Prompt is printed at the end.
++      matchedPrompt = body;
++    }
++  }
++
++  if (matchedPrompt !== null) {
++    return { detected: true, prompt: matchedPrompt };
++  }
++  return { detected: false, prompt: DEFAULT_CONTINUE_FROM_HANDOFF_PROMPT };
++}
++
++export function classifyContextLoad(input: {
++  readonly usedTokens: number;
++  readonly usedPercentage: number | null;
++  readonly autoCompactThreshold: number | null;
++  readonly profile: ModelContextProfile;
++}): ContextLoadTier {
++  const { usedTokens, usedPercentage, autoCompactThreshold, profile } = input;
++  const nearAutoCompact =
++    autoCompactThreshold !== null &&
++    autoCompactThreshold > 0 &&
++    usedTokens >= autoCompactThreshold * 0.85;
++  const approachingAutoCompact =
++    autoCompactThreshold !== null &&
++    autoCompactThreshold > 0 &&
++    usedTokens >= autoCompactThreshold * 0.72;
++
++  const criticalPct = profile.isLargeWindow ? 60 : 78;
++  const heavyPct = profile.isLargeWindow ? 45 : 60;
++  const watchPct = profile.isLargeWindow ? 32 : 45;
++
++  if (
++    nearAutoCompact ||
++    usedTokens >= profile.handoffAtTokens ||
++    (usedPercentage !== null && usedPercentage >= criticalPct)
++  ) {
++    return "critical";
++  }
++  if (
++    approachingAutoCompact ||
++    usedTokens >= profile.compactAtTokens ||
++    (usedPercentage !== null && usedPercentage >= heavyPct)
++  ) {
++    return "heavy";
++  }
++  if (
++    usedTokens >= profile.smartMaxTokens ||
++    (usedPercentage !== null && usedPercentage >= watchPct)
++  ) {
++    return "watch";
++  }
++  if (usedTokens >= profile.coldQuotaWarnTokens) {
++    return "smart";
++  }
++  return "light";
++}
++
++function normalizeModelId(model: string | null | undefined): string | null {
++  if (!model) return null;
++  return model.trim().toLowerCase();
++}
++
++export function evaluatePromptCacheAdvisor(
++  input: PromptCacheAdvisorInput,
++): PromptCacheAdvisorResult {
++  const usedTokens = Math.max(
++    0,
++    input.contextWindow?.usedTokens ?? input.liveTokenUsage?.usedTokens ?? 0,
++  );
++  const maxTokens = input.contextWindow?.maxTokens ?? input.liveTokenUsage?.maxTokens ?? null;
++  const usedPercentage =
++    input.contextWindow?.usedPercentage ??
++    (maxTokens !== null && maxTokens > 0 ? Math.min(100, (usedTokens / maxTokens) * 100) : null);
++  const autoCompactThreshold =
++    input.contextWindow?.autoCompactThreshold ?? input.liveTokenUsage?.autoCompactThreshold ?? null;
++
++  const lastInputTokens =
++    input.latestTurn?.inputTokens ??
++    input.liveTokenUsage?.inputTokens ??
++    input.contextWindow?.inputTokens ??
++    null;
++  const lastCachedInputTokens =
++    input.latestTurn?.cachedInputTokens ??
++    input.liveTokenUsage?.cachedInputTokens ??
++    input.contextWindow?.cachedInputTokens ??
++    null;
++  const lastCacheHitRatio =
++    lastInputTokens !== null && lastInputTokens > 0 && lastCachedInputTokens !== null
++      ? Math.max(0, Math.min(1, lastCachedInputTokens / lastInputTokens))
++      : null;
++
++  const modelProfile = resolveModelContextProfile({
++    model: input.selectedModel ?? input.latestTurn?.model,
++    provider: input.provider,
++    maxTokens,
++  });
++
++  const compactionCount = Math.max(0, input.compactionCount ?? 0);
++  const compactionCapReached = compactionCount >= modelProfile.maxCompactionsBeforeHandoff;
++
++  const loadTier = classifyContextLoad({
++    usedTokens,
++    usedPercentage,
++    autoCompactThreshold,
++    profile: modelProfile,
++  });
++
++  const lastActivityMs =
++    parseTimestampMs(input.latestTurn?.completedAt) ??
++    parseTimestampMs(input.liveTokenUsage?.updatedAt) ??
++    parseTimestampMs(input.contextWindow?.updatedAt);
++
++  const userOverride =
++    input.ttlOverrideMs != null && Number.isFinite(input.ttlOverrideMs) && input.ttlOverrideMs > 0
++      ? input.ttlOverrideMs
++      : null;
++  const serverExpiresAtMs =
++    parseTimestampMs(input.liveTokenUsage?.promptCacheExpiresAt) ??
++    parseTimestampMs(input.latestTurn?.promptCacheExpiresAt);
++  const serverTtlMs =
++    input.liveTokenUsage?.promptCacheTtlMs ??
++    input.latestTurn?.promptCacheTtlMs ??
++    input.earlierPromptCacheTtlMs ??
++    null;
++
++  let ttlMs: number;
++  let ttlSource: PromptCacheAdvisorResult["ttlSource"];
++  let confidence: CacheConfidence;
++  let expiresAtMs: number | null = null;
++
++  if (userOverride !== null) {
++    ttlMs = userOverride;
++    ttlSource = "user_override";
++    confidence = "estimated";
++    expiresAtMs = lastActivityMs !== null ? lastActivityMs + ttlMs : null;
++  } else if (serverExpiresAtMs !== null) {
++    ttlMs = serverTtlMs ?? defaultPromptCacheTtlMs(input.provider);
++    ttlSource = "server_expires_at";
++    confidence = "exact";
++    expiresAtMs = serverExpiresAtMs;
++  } else if (serverTtlMs !== null && serverTtlMs > 0) {
++    ttlMs = serverTtlMs;
++    ttlSource = "server_ttl";
++    confidence = "exact";
++    expiresAtMs = lastActivityMs !== null ? lastActivityMs + ttlMs : null;
++  } else {
++    ttlMs = defaultPromptCacheTtlMs(input.provider);
++    ttlSource = "provider_default";
++    confidence = "estimated";
++    expiresAtMs = lastActivityMs !== null ? lastActivityMs + ttlMs : null;
++  }
++
++  const elapsedMs = lastActivityMs !== null ? Math.max(0, input.nowMs - lastActivityMs) : null;
++  const remainingMs = expiresAtMs !== null ? expiresAtMs - input.nowMs : null;
++
++  const prevModel = normalizeModelId(input.latestTurn?.model);
++  const nextModel = normalizeModelId(input.selectedModel);
++  const modelChanged =
++    prevModel !== null &&
++    nextModel !== null &&
++    prevModel !== nextModel &&
++    !prevModel.startsWith(`${nextModel}-`) &&
++    !nextModel.startsWith(`${prevModel}-`);
++
++  const invalidationReason: PromptCacheAdvisorResult["invalidationReason"] =
++    input.pendingProviderSwitch ? "provider_switch" : modelChanged ? "model_switch" : null;
++
++  let state: CacheWarmthState;
++  if (input.freshSessionPending) {
++    state = "fresh";
++  } else if (lastActivityMs === null && usedTokens === 0) {
++    state = "none";
++  } else if (input.isWorking) {
++    state = "working";
++  } else if (invalidationReason !== null) {
++    state = "invalidated";
++  } else if (remainingMs === null) {
++    state = "none";
++  } else if (remainingMs <= 0) {
++    state = "cold";
++  } else if (remainingMs <= expiringLeadMsForTtl(ttlMs)) {
++    state = "expiring";
++  } else {
++    state = "warm";
++  }
++
++  const extractedHandoff =
++    !input.isWorking && !input.freshSessionPending
++      ? extractHandoffContinuationPrompt(input.latestAssistantText)
++      : { detected: false, prompt: DEFAULT_CONTINUE_FROM_HANDOFF_PROMPT };
++  const handoffReady =
++    extractedHandoff.detected && state !== "none" && state !== "fresh" && state !== "working";
++
++  const recommendation = resolveRecommendation({
++    state,
++    loadTier,
++    supportsNativeCompact: input.supportsNativeCompact,
++    compactionCapReached,
++    handoffReady,
++  });
++
++  return {
++    state,
++    confidence,
++    ttlMs,
++    ttlSource,
++    lastActivityMs,
++    expiresAtMs,
++    remainingMs,
++    elapsedMs,
++    usedTokens,
++    maxTokens,
++    usedPercentage,
++    autoCompactThreshold,
++    lastCacheHitRatio,
++    lastCachedInputTokens,
++    lastInputTokens,
++    modelProfile,
++    compactionCount,
++    compactionCapReached,
++    loadTier,
++    invalidationReason,
++    handoffReady,
++    continuationPrompt: extractedHandoff.prompt,
++    recommendation,
++  };
++}
++
++function resolveRecommendation(input: {
++  readonly state: CacheWarmthState;
++  readonly loadTier: ContextLoadTier;
++  readonly supportsNativeCompact: boolean;
++  readonly compactionCapReached: boolean;
++  readonly handoffReady: boolean;
++}): PromptCacheAdvisorResult["recommendation"] {
++  const { state, loadTier, supportsNativeCompact, compactionCapReached, handoffReady } = input;
++
++  if (state === "none" || state === "fresh" || state === "working") {
++    return {
++      kind: "none",
++      highlightCompact: false,
++      highlightHandoff: false,
++      suggestZeroColdRead: false,
++    };
++  }
++
++  if (handoffReady) {
++    return {
++      kind: "handoff_ready",
++      highlightCompact: false,
++      highlightHandoff: true,
++      suggestZeroColdRead: false,
++    };
++  }
++
++  if (state === "invalidated") {
++    if (loadTier === "light") {
++      return {
++        kind: "keep_going",
++        highlightCompact: false,
++        highlightHandoff: false,
++        suggestZeroColdRead: false,
++      };
++    }
++    return {
++      kind: "handoff_on_switch",
++      highlightCompact: false,
++      highlightHandoff: true,
++      suggestZeroColdRead: false,
++    };
++  }
++
++  if (state === "warm") {
++    if (loadTier === "light" || loadTier === "smart" || loadTier === "watch") {
++      return {
++        kind: "keep_going",
++        highlightCompact: false,
++        highlightHandoff: false,
++        suggestZeroColdRead: false,
++      };
++    }
++    if (supportsNativeCompact && compactionCapReached) {
++      return {
++        kind: "handoff_after_compacts",
++        highlightCompact: false,
++        highlightHandoff: true,
++        suggestZeroColdRead: false,
++      };
++    }
++    if (supportsNativeCompact) {
++      return {
++        kind: "compact_while_warm",
++        highlightCompact: true,
++        highlightHandoff: true,
++        suggestZeroColdRead: false,
++      };
++    }
++    return {
++      kind: "handoff_before_expiry",
++      highlightCompact: false,
++      highlightHandoff: true,
++      suggestZeroColdRead: false,
++    };
++  }
++
++  if (state === "expiring") {
++    if (loadTier === "heavy" || loadTier === "critical") {
++      if (supportsNativeCompact && compactionCapReached) {
++        return {
++          kind: "handoff_after_compacts",
++          highlightCompact: false,
++          highlightHandoff: true,
++          suggestZeroColdRead: false,
++        };
++      }
++      return {
++        kind: "handoff_before_expiry",
++        highlightCompact: supportsNativeCompact,
++        highlightHandoff: true,
++        suggestZeroColdRead: false,
++      };
++    }
++    if (loadTier === "watch") {
++      return {
++        kind: "handoff_before_expiry",
++        highlightCompact: supportsNativeCompact && !compactionCapReached,
++        highlightHandoff: true,
++        suggestZeroColdRead: false,
++      };
++    }
++    return {
++      kind: "keep_going",
++      highlightCompact: false,
++      highlightHandoff: false,
++      suggestZeroColdRead: false,
++    };
++  }
++
++  // state === "cold"
++  if (loadTier === "light") {
++    return {
++      kind: "keep_going",
++      highlightCompact: false,
++      highlightHandoff: false,
++      suggestZeroColdRead: false,
++    };
++  }
++  if (loadTier === "smart" || loadTier === "watch") {
++    return {
++      kind: "handoff_optional",
++      highlightCompact: false,
++      highlightHandoff: loadTier === "watch",
++      suggestZeroColdRead: false,
++    };
++  }
++  return {
++    kind: "handoff_cold",
++    highlightCompact: false,
++    highlightHandoff: true,
++    suggestZeroColdRead: true,
++  };
++}
++
++export function formatCacheDurationShort(ms: number): string {
++  const clamped = Math.max(0, Math.round(ms / 1000));
++  if (clamped < 60) return `${clamped}s`;
++  const totalMinutes = Math.floor(clamped / 60);
++  const seconds = clamped % 60;
++  if (totalMinutes < 60) {
++    return totalMinutes < 10 && seconds > 0 ? `${totalMinutes}m ${seconds}s` : `${totalMinutes}m`;
++  }
++  const hours = Math.floor(totalMinutes / 60);
++  const minutes = totalMinutes % 60;
++  return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
++}
++
++export function formatCompactTokens(tokens: number): string {
++  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
++  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}k`;
++  return String(tokens);
++}
++
++const VERSIONED_THREAD_TITLE_SUFFIX_REGEX = /\s*\(v(\d+)\)\s*$/i;
++
++function parseVersionedThreadTitle(rawTitle: string): {
++  readonly base: string;
++  readonly version: number;
++} {
++  const trimmed = rawTitle.trim();
++  const match = VERSIONED_THREAD_TITLE_SUFFIX_REGEX.exec(trimmed);
++  if (!match) {
++    return { base: trimmed, version: 1 };
++  }
++  const base = trimmed.slice(0, match.index).trim();
++  const parsedVersion = Number.parseInt(match[1] ?? "1", 10);
++  if (base.length === 0 || !Number.isFinite(parsedVersion) || parsedVersion < 1) {
++    return { base: trimmed, version: 1 };
++  }
++  return { base, version: parsedVersion };
++}
++
++/**
++ * Builds the next unique versioned title when continuing a settled thread (e.g.
++ * "Fix OAuth race" -> "Fix OAuth race (v2)" -> "Fix OAuth race (v3)").
++ * Returns null if the source thread has no real title yet (blank or "New thread").
++ */
++export function buildNextVersionedThreadTitle(
++  sourceTitle: string | null | undefined,
++  existingProjectTitles: ReadonlyArray<string> = [],
++): string | null {
++  const trimmed = (sourceTitle ?? "").trim();
++  if (trimmed.length === 0 || trimmed.toLowerCase() === "new thread") {
++    return null;
++  }
++
++  const { base, version } = parseVersionedThreadTitle(trimmed);
++  if (base.length === 0 || base.toLowerCase() === "new thread") {
++    return null;
++  }
++
++  const normalizedBase = base.toLowerCase();
++  let highestVersion = version;
++  for (const existing of existingProjectTitles) {
++    const candidate = parseVersionedThreadTitle(existing);
++    if (candidate.base.toLowerCase() === normalizedBase) {
++      highestVersion = Math.max(highestVersion, candidate.version);
++    }
++  }
++
++  return `${base} (v${highestVersion + 1})`;
++}
+diff --git a/apps/web/src/components/chat/PromptCacheAdvisor.tsx b/apps/web/src/components/chat/PromptCacheAdvisor.tsx
+new file mode 100644
+index 00000000..a5b7c484
+--- /dev/null
++++ b/apps/web/src/components/chat/PromptCacheAdvisor.tsx
+@@ -0,0 +1,1008 @@
++import { T, useGT, Var } from "gt-react";
++import {
++  ArrowUpRightIcon,
++  CheckIcon,
++  ClipboardCopyIcon,
++  CornerDownLeftIcon,
++  FlameIcon,
++  RotateCcwIcon,
++  ShieldCheckIcon,
++  SnowflakeIcon,
++  TimerIcon,
++} from "lucide-react";
++import { useEffect, useState, useSyncExternalStore } from "react";
++import { cn } from "../../lib/utils";
++import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
++import {
++  evaluatePromptCacheAdvisor,
++  formatCacheDurationShort,
++  formatCompactTokens,
++  HANDOFF_SKILL_PROMPT,
++  presetsForProvider,
++  ZERO_COLD_READ_HANDOFF_PROMPT,
++  type ContextLoadTier,
++  type ModelContextProfileId,
++  type PromptCacheAdvisorInput,
++  type PromptCacheAdvisorResult,
++  type ProviderTtlPreset,
++} from "./PromptCacheAdvisor.logic";
++
++const TTL_OVERRIDES_STORAGE_KEY = "t3code.mod.promptCacheTtlOverrides.v1";
++const TTL_OVERRIDES_EVENT = "t3code-cache-ttl-overrides-changed";
++
++export type PromptCacheAdvisorSignal = Omit<PromptCacheAdvisorInput, "nowMs" | "ttlOverrideMs">;
++
++let cachedOverridesRaw: string | null | undefined;
++let cachedOverridesValue: Readonly<Record<string, number>> = {};
++
++function readTtlOverridesSnapshot(): Readonly<Record<string, number>> {
++  if (typeof window === "undefined") return cachedOverridesValue;
++  try {
++    const raw = window.localStorage.getItem(TTL_OVERRIDES_STORAGE_KEY);
++    if (raw === cachedOverridesRaw) return cachedOverridesValue;
++    cachedOverridesRaw = raw;
++    if (!raw) {
++      cachedOverridesValue = {};
++      return cachedOverridesValue;
++    }
++    const parsed = JSON.parse(raw) as unknown;
++    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
++      cachedOverridesValue = {};
++      return cachedOverridesValue;
++    }
++    const out: Record<string, number> = {};
++    for (const [key, value] of Object.entries(parsed)) {
++      if (typeof value === "number" && Number.isFinite(value) && value > 0) {
++        out[key] = value;
++      }
++    }
++    cachedOverridesValue = out;
++    return cachedOverridesValue;
++  } catch {
++    return cachedOverridesValue;
++  }
++}
++
++function subscribeTtlOverrides(onStoreChange: () => void): () => void {
++  if (typeof window === "undefined") return () => {};
++  window.addEventListener("storage", onStoreChange);
++  window.addEventListener(TTL_OVERRIDES_EVENT, onStoreChange);
++  return () => {
++    window.removeEventListener("storage", onStoreChange);
++    window.removeEventListener(TTL_OVERRIDES_EVENT, onStoreChange);
++  };
++}
++
++function writeTtlOverride(providerKey: string, ms: number | null): void {
++  if (typeof window === "undefined") return;
++  try {
++    const next: Record<string, number> = { ...readTtlOverridesSnapshot() };
++    if (ms === null) {
++      delete next[providerKey];
++    } else {
++      next[providerKey] = ms;
++    }
++    const serialized = JSON.stringify(next);
++    window.localStorage.setItem(TTL_OVERRIDES_STORAGE_KEY, serialized);
++    cachedOverridesRaw = serialized;
++    cachedOverridesValue = next;
++    window.dispatchEvent(new CustomEvent(TTL_OVERRIDES_EVENT));
++  } catch {
++    // Ignore storage quota / private mode errors.
++  }
++}
++
++function usePromptCacheEvaluation(
++  signal: PromptCacheAdvisorSignal | null | undefined,
++  fastTick: boolean,
++): {
++  readonly result: PromptCacheAdvisorResult | null;
++  readonly overrideMs: number | null;
++  readonly setOverrideMs: (ms: number | null) => void;
++} {
++  const overrides = useSyncExternalStore(
++    subscribeTtlOverrides,
++    readTtlOverridesSnapshot,
++    () => cachedOverridesValue,
++  );
++  const [nowMs, setNowMs] = useState<number>(() => Date.now());
++
++  const providerKey = signal?.provider ?? null;
++  const overrideMs = providerKey !== null ? (overrides[providerKey] ?? null) : null;
++
++  const result = signal
++    ? evaluatePromptCacheAdvisor({
++        ...signal,
++        ttlOverrideMs: overrideMs,
++        nowMs,
++      })
++    : null;
++
++  const shouldTick = signal != null && result?.state !== "none" && result?.state !== "fresh";
++  const tickIntervalMs =
++    fastTick ||
++    result?.state === "expiring" ||
++    (result?.state === "warm" && (result.remainingMs ?? Infinity) <= 10 * 60_000)
++      ? 1_000
++      : 10_000;
++
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- drives a wall-clock interval timer for the live cache expiry countdown
++  useEffect(() => {
++    if (!shouldTick) return;
++    const id = window.setInterval(() => {
++      if (document.visibilityState === "visible") {
++        setNowMs(Date.now());
++      }
++    }, tickIntervalMs);
++    return () => window.clearInterval(id);
++  }, [shouldTick, tickIntervalMs]);
++
++  const setOverrideMs = (ms: number | null) => {
++    if (!providerKey) return;
++    writeTtlOverride(providerKey, ms);
++    setNowMs(Date.now());
++  };
++
++  return { result, overrideMs, setOverrideMs };
++}
++
++function useModelProfileLabel(id: ModelContextProfileId | undefined): string {
++  const gt = useGT();
++  switch (id) {
++    case "gpt6_astra_1m":
++      return gt`GPT-6 Astra (1M)`;
++    case "gpt6_astra_272k":
++      return gt`GPT-6 Astra (272k)`;
++    case "gpt6_sol_1m":
++      return gt`GPT-6 Sol (1M)`;
++    case "gpt6_sol_272k":
++      return gt`GPT-6 Sol (272k)`;
++    case "gpt6_terra_1m":
++      return gt`GPT-6 Terra (1M)`;
++    case "gpt6_terra_272k":
++      return gt`GPT-6 Terra (272k)`;
++    case "codex_1m":
++      return gt`Codex (1M)`;
++    case "codex_272k":
++      return gt`Codex (272k)`;
++    case "claude_opus_1m":
++      return gt`Claude Opus (1M)`;
++    case "claude_opus_200k":
++      return gt`Claude Opus (200k)`;
++    case "claude_sonnet_1m":
++      return gt`Claude Sonnet (1M)`;
++    case "claude_sonnet_200k":
++      return gt`Claude Sonnet (200k)`;
++    case "gemini4_carbon":
++      return gt`Gemini 4 Carbon`;
++    case "gemini4_neon":
++      return gt`Gemini 4 Neon`;
++    case "gemini4_hydrogen":
++      return gt`Gemini 4 Hydrogen`;
++    case "gemini_flash":
++      return gt`Gemini Flash`;
++    case "fast_1m":
++      return gt`Fast Model (1M)`;
++    case "fast_200k":
++      return gt`Fast Model`;
++    case "default_1m":
++      return gt`1M Context Model`;
++    case "default_200k":
++    default:
++      return gt`Standard Context Model`;
++  }
++}
++
++function useLoadTierLabel(tier: ContextLoadTier): string {
++  const gt = useGT();
++  switch (tier) {
++    case "light":
++      return gt`Light`;
++    case "smart":
++      return gt`Smart Zone`;
++    case "watch":
++      return gt`Watch`;
++    case "heavy":
++      return gt`Heavy`;
++    case "critical":
++      return gt`Rot / Critical`;
++  }
++}
++
++function usePillPresentation(result: PromptCacheAdvisorResult | null): {
++  readonly label: string;
++  readonly dotClass: string;
++  readonly buttonClass: string;
++  readonly icon: "warm" | "expiring" | "cold" | "fresh" | "ready";
++} {
++  const gt = useGT();
++  if (!result) {
++    return {
++      label: "",
++      dotClass: "bg-muted-foreground",
++      buttonClass: "text-muted-foreground",
++      icon: "cold",
++    };
++  }
++
++  if (result.handoffReady) {
++    return {
++      label: gt`Handoff ready`,
++      dotClass: "bg-success",
++      buttonClass: "text-success bg-success/12 hover:bg-success/20 border-success/30",
++      icon: "ready",
++    };
++  }
++
++  const prefix = result.confidence === "estimated" ? "~" : "";
++
++  switch (result.state) {
++    case "working":
++      return {
++        label: gt`Cache live`,
++        dotClass: "bg-success animate-pulse",
++        buttonClass: "text-muted-foreground hover:text-foreground",
++        icon: "warm",
++      };
++    case "fresh":
++      return {
++        label: gt`Fresh context`,
++        dotClass: "bg-info",
++        buttonClass: "text-info",
++        icon: "fresh",
++      };
++    case "warm": {
++      const duration =
++        result.remainingMs !== null
++          ? `${prefix}${formatCacheDurationShort(result.remainingMs)}`
++          : "";
++      const compactWarm = result.recommendation.kind === "compact_while_warm";
++      const handoffWarm =
++        result.recommendation.kind === "handoff_after_compacts" ||
++        result.recommendation.kind === "handoff_before_expiry";
++
++      if (handoffWarm) {
++        return {
++          label: duration ? gt`Warm ${{ duration }} · Handoff` : gt`Warm · Handoff`,
++          dotClass: "bg-warning",
++          buttonClass: "text-warning bg-warning-surface hover:bg-warning/15 border-warning/25",
++          icon: "warm",
++        };
++      }
++      if (compactWarm) {
++        return {
++          label: duration ? gt`Warm ${{ duration }} · Compact?` : gt`Warm · Compact?`,
++          dotClass: "bg-warning",
++          buttonClass: "text-warning bg-warning-surface hover:bg-warning/15",
++          icon: "warm",
++        };
++      }
++      return {
++        label: duration ? gt`Warm ${{ duration }}` : gt`Warm`,
++        dotClass: "bg-success",
++        buttonClass: "text-success bg-success/10 hover:bg-success/15",
++        icon: "warm",
++      };
++    }
++    case "expiring": {
++      const duration =
++        result.remainingMs !== null
++          ? `${prefix}${formatCacheDurationShort(result.remainingMs)}`
++          : "";
++      return {
++        label: duration ? gt`Expiring ${{ duration }}` : gt`Expiring`,
++        dotClass: "bg-warning animate-pulse",
++        buttonClass: "text-warning bg-warning-surface hover:bg-warning/20 border-warning/30",
++        icon: "expiring",
++      };
++    }
++    case "invalidated":
++      return {
++        label: gt`Cold · Switch`,
++        dotClass: "bg-info",
++        buttonClass: "text-info bg-info/10 hover:bg-info/15 border-info/25",
++        icon: "cold",
++      };
++    case "cold": {
++      const needsHandoff = result.recommendation.kind === "handoff_cold";
++      const tokens = result.usedTokens > 0 ? formatCompactTokens(result.usedTokens) : "";
++      return {
++        label: needsHandoff ? gt`Cold · Handoff` : tokens ? gt`Cold · ${{ tokens }}` : gt`Cold`,
++        dotClass: needsHandoff ? "bg-error" : "bg-info/80",
++        buttonClass: needsHandoff
++          ? "text-error bg-error-surface hover:bg-error/15 border-error/25"
++          : "text-muted-foreground bg-muted/40 hover:bg-muted/70 hover:text-foreground",
++        icon: "cold",
++      };
++    }
++    default:
++      return {
++        label: "",
++        dotClass: "bg-muted-foreground",
++        buttonClass: "text-muted-foreground",
++        icon: "cold",
++      };
++  }
++}
++
++function useRecommendationCopy(
++  result: PromptCacheAdvisorResult | null,
++  signal: PromptCacheAdvisorSignal | null | undefined,
++): {
++  readonly badge: string;
++  readonly headline: string;
++  readonly reason: string;
++  readonly secondaryNote: string | null;
++} {
++  const gt = useGT();
++  const modelLabel = useModelProfileLabel(result?.modelProfile.id);
++  if (!result || !signal) {
++    return { badge: "", headline: "", reason: "", secondaryNote: null };
++  }
++
++  const { state, loadTier, invalidationReason, recommendation, modelProfile, compactionCount } =
++    result;
++  const providerLabel = signal.providerLabel;
++  const smartLimit = formatCompactTokens(modelProfile.smartMaxTokens);
++  const compactLimit = formatCompactTokens(modelProfile.compactAtTokens);
++  const coldWarnLimit = formatCompactTokens(modelProfile.coldQuotaWarnTokens);
++  const maxCompacts = modelProfile.maxCompactionsBeforeHandoff;
++  const usedText = formatCompactTokens(result.usedTokens);
++
++  if (state === "fresh") {
++    return {
++      badge: gt`Fresh session armed`,
++      headline: gt`Next message starts with a clean context`,
++      reason: gt`Your next send clears conversation history and starts building a brand-new prompt cache.`,
++      secondaryNote: null,
++    };
++  }
++  if (state === "working") {
++    return {
++      badge: gt`Turn active`,
++      headline: gt`Prompt cache is actively being used`,
++      reason: gt`Cache status updates automatically once this turn finishes.`,
++      secondaryNote: null,
++    };
++  }
++  if (state === "none") {
++    return {
++      badge: gt`Ready`,
++      headline: gt`No prior turn context yet`,
++      reason: gt`Send a message to start tracking context cache warmth.`,
++      secondaryNote: null,
++    };
++  }
++
++  switch (recommendation.kind) {
++    case "handoff_ready":
++      return {
++        badge: gt`Ready to continue`,
++        headline: gt`Continuation Prompt detected in the latest reply`,
++        reason: gt`Click "Settle & Continue in New Thread" below to settle this thread (leaving its transcript searchable, with no /clear or /exit needed) and open a fresh thread in the same project, branch/worktree, and model with the prompt prefilled.`,
++        secondaryNote: gt`Nothing is auto-sent. Review the prefilled prompt in the new thread and press Enter when ready.`,
++      };
++    case "handoff_on_switch":
++      return {
++        badge: gt`Handoff before switch`,
++        headline:
++          invalidationReason === "provider_switch"
++            ? gt`Switching providers invalidates the cached prefix`
++            : gt`Switching models invalidates the cached prefix`,
++        reason: gt`Sending into a different model or provider pays an uncached read on the current ${{ usedText }} context. Writing a structured session handoff transfers locked decisions cleanly without raw noise.`,
++        secondaryNote: gt`Run session-handoff on the original model while still warm, then use "Settle & Continue in New Thread".`,
++      };
++    case "handoff_after_compacts":
++      return {
++        badge: gt`Compaction limit (${{ count: compactionCount }}/${{ max: maxCompacts }})`,
++        headline: gt`Prefer Session Handoff over another /compact on ${{ modelLabel }}`,
++        reason: gt`This thread has already compacted ${{ count: compactionCount }} times (the recommended cap of ${{ max: maxCompacts }} for ${{ modelLabel }}). Repeated lossy summaries compound drift and forget rejected dead ends.`,
++        secondaryNote: gt`Generate .handoff/LATEST.md now while cache is still warm (~90% off), then click "Settle & Continue in New Thread".`,
++      };
++    case "compact_while_warm":
++      return {
++        badge: gt`Compact while warm (${{ count: compactionCount }}/${{ max: maxCompacts }})`,
++        headline:
++          loadTier === "critical"
++            ? gt`Near context-rot / auto-compact cliff: compact or hand off while warm`
++            : gt`Ideal point to /compact ${{ modelLabel }} while cache is warm`,
++        reason: gt`Context (${{ usedText }}) crossed ${{ modelLabel }}'s ${{ compactLimit }} compact zone. Running /compact while warm reads history at ~90% off instead of paying a cold re-read later.`,
++        secondaryNote: gt`Tip: guide it (e.g. "/compact keep file paths, locked decisions, and active errors"). Choose Session Handoff instead if pivoting tasks, stuck in debug loops, or switching models.`,
++      };
++    case "handoff_before_expiry":
++      if (state === "warm") {
++        return {
++          badge: gt`Handoff while warm`,
++          headline: gt`Context is heavy for ${{ modelLabel }}: hand off while cache is warm`,
++          reason: gt`${{ providerLabel }} does not expose manual /compact here, and ${{ usedText }} crossed ${{ modelLabel }}'s ${{ compactLimit }} heavy zone. Generating a handoff while warm reads at ~90% off and drops your next session to ~5k tokens.`,
++          secondaryNote: gt`After the handoff finishes, click "Settle & Continue in New Thread" to move seamlessly.`,
++        };
++      }
++      return {
++        badge:
++          signal.supportsNativeCompact && !result.compactionCapReached
++            ? gt`Compact or Handoff soon`
++            : gt`Handoff before expiry`,
++        headline: gt`Cache expires soon at ${{ usedText }}: act before 0 to save ~90%`,
++        reason:
++          signal.supportsNativeCompact && !result.compactionCapReached
++            ? gt`Before the timer hits 0, either run /compact (${{ count: compactionCount }}/${{ max: maxCompacts }} used, best if staying on this sub-task) or run session-handoff (best if pausing, switching tasks, or clearing debug noise).`
++            : gt`Before the timer hits 0, run session-handoff so the summary reads ${{ usedText }} at cached rates instead of paying a cold rebuild later.`,
++        secondaryNote: gt`Never use automatic keep-alive pings. Only act if you genuinely plan to continue.`,
++      };
++    case "handoff_optional":
++      if (loadTier === "smart") {
++        return {
++          badge: gt`Cold · Smart Zone`,
++          headline: gt`${{ modelLabel }} is still sharp at ${{ usedText }}: resume or hand off for quota`,
++          reason: gt`Quality-wise, ${{ usedText }} is still inside ${{ modelLabel }}'s Smart Zone (under ${{ smartLimit }}). However, because the cache is cold, the next message will pay an uncached ${{ usedText }} rebuild.`,
++          secondaryNote: gt`Resume normally for 1–2 quick follow-ups. Use Session Handoff only if starting a bigger new phase or to avoid repeated cold rebuilds on short TTLs.`,
++        };
++      }
++      return {
++        badge: gt`Cold · Handoff optional`,
++        headline: gt`Cache is cold and approaching ${{ modelLabel }}'s heavy zone (${{ compactLimit }})`,
++        reason: gt`The next message pays an uncached ${{ usedText }} read and context is leaving the Smart Zone (${{ smartLimit }}). Resume for a quick wrap-up, or hand off now to start lean.`,
++        secondaryNote: gt`Avoid running /compact on a cold thread, because it still pays the full uncached read first.`,
++      };
++    case "handoff_cold":
++      return {
++        badge: gt`Cold · Handoff recommended`,
++        headline: gt`Avoid /compact on a cold ${{ usedText }} thread: prefer Session Handoff`,
++        reason: gt`${{ usedText }} is past ${{ modelLabel }}'s ${{ compactLimit }} threshold and cache is cold. Running /compact pays a full uncached read AND produces a lossy summary; a fresh handoff resets future turns to ~5k tokens.`,
++        secondaryNote: gt`Fastest zero-cold-read option: click "Settle & Cold-Start New Thread" if git holds your work, or run session-handoff here once to preserve verbal decisions and rejected dead ends.`,
++      };
++    case "keep_going":
++    default:
++      if (state === "invalidated") {
++        return {
++          badge: gt`Cold on switch (small)`,
++          headline:
++            invalidationReason === "provider_switch"
++              ? gt`Switching providers resets the cache, but context is light`
++              : gt`Switching models resets the cache, but context is light`,
++          reason: gt`Because context is under ${{ coldWarnLimit }} for ${{ modelLabel }}, continuing directly is cheap and keeps full fidelity.`,
++          secondaryNote: null,
++        };
++      }
++      if (state === "cold") {
++        return {
++          badge: gt`Cold · Safe to resume`,
++          headline: gt`Cache is cold, but ${{ usedText }} is light for ${{ modelLabel }}: keep going`,
++          reason: gt`Re-warming under ${{ coldWarnLimit }} is inexpensive and preserves 100% conversational nuance. Compacting or handing off right now is not worth the detail loss.`,
++          secondaryNote: null,
++        };
++      }
++      if (state === "expiring") {
++        return {
++          badge: gt`Expiring (Smart Zone)`,
++          headline: gt`Cache expires soon, but ${{ modelLabel }} is comfortably inside its Smart Zone`,
++          reason: gt`If you send within the countdown, your cache refreshes automatically. If you step away, ${{ usedText }} is still well below the ${{ compactLimit }} heavy threshold.`,
++          secondaryNote: null,
++        };
++      }
++      return {
++        badge: loadTier === "watch" ? gt`Keep going · Watch` : gt`Keep going`,
++        headline:
++          loadTier === "watch"
++            ? gt`Cache is warm; approaching ${{ modelLabel }}'s ${{ compactLimit }} compact zone`
++            : gt`Cache is warm and ${{ modelLabel }} is in its Smart Zone`,
++        reason:
++          loadTier === "watch"
++            ? gt`Your prompt prefix is cached (~90% off). Keep going if mid-step, or use a natural milestone between ${{ smartLimit }} and ${{ compactLimit }} to compact or hand off cleanly.`
++            : gt`Your prompt prefix is cached (~90% input discount) and ${{ usedText }} is well inside ${{ modelLabel }}'s Smart Zone (under ${{ smartLimit }}). Continue working normally.`,
++        secondaryNote:
++          loadTier === "smart" || loadTier === "watch"
++            ? gt`Tip: if you are pivoting to an unrelated task or stuck in a debug loop, a Session Handoff while warm is cheap and gives a clean slate.`
++            : null,
++      };
++  }
++}
++
++function usePresetLabel(preset: ProviderTtlPreset): string {
++  const gt = useGT();
++  const base = formatCacheDurationShort(preset.ms);
++  if (preset.hintKind === "api") return gt`${{ base }} (API)`;
++  if (preset.hintKind === "subscription") return gt`${{ base }} (Sub)`;
++  return base;
++}
++
++function TtlPresetButton({
++  preset,
++  active,
++  onSelect,
++}: {
++  readonly preset: ProviderTtlPreset;
++  readonly active: boolean;
++  readonly onSelect: (ms: number) => void;
++}) {
++  const label = usePresetLabel(preset);
++  return (
++    <button
++      type="button"
++      onClick={() => onSelect(preset.ms)}
++      className={cn(
++        "cursor-pointer rounded border px-1.5 py-0.5 text-3xs font-medium transition-colors",
++        active
++          ? "border-foreground/30 bg-foreground/10 text-foreground"
++          : "border-border/60 bg-transparent text-muted-foreground hover:text-foreground",
++      )}
++    >
++      {label}
++    </button>
++  );
++}
++
++export function PromptCacheAdvisorPill({
++  signal,
++  onInsertPrompt,
++  onSettleAndContinueInNewThread,
++}: {
++  readonly signal: PromptCacheAdvisorSignal | null | undefined;
++  /** Prefills the composer draft ONLY and never submits automatically. */
++  readonly onInsertPrompt?: ((text: string) => void) | undefined;
++  /** Settles this thread and opens a new draft thread in the same project/worktree with prefilled prompt (never auto-sends). */
++  readonly onSettleAndContinueInNewThread?:
++    | ((continuationPrompt: string) => Promise<void> | void)
++    | undefined;
++}) {
++  const gt = useGT();
++  const [open, setOpen] = useState(false);
++  const [copiedId, setCopiedId] = useState<string | null>(null);
++  const [isSettling, setIsSettling] = useState(false);
++  const { result, overrideMs, setOverrideMs } = usePromptCacheEvaluation(signal, open);
++  const pill = usePillPresentation(result);
++  const copy = useRecommendationCopy(result, signal);
++  const modelProfileLabel = useModelProfileLabel(result?.modelProfile.id);
++  const loadTierLabel = useLoadTierLabel(result?.loadTier ?? "light");
++
++  if (!signal || !result || result.state === "none") return null;
++
++  const presets = presetsForProvider(signal.provider);
++  const cacheHitPct =
++    result.lastCacheHitRatio !== null ? Math.round(result.lastCacheHitRatio * 100) : null;
++  const usedPct = result.usedPercentage !== null ? Math.round(result.usedPercentage) : null;
++  const remainingText = formatCacheDurationShort(result.remainingMs ?? 0);
++  const expiredAgoText = formatCacheDurationShort(Math.abs(result.remainingMs ?? 0));
++  const ttlText = formatCacheDurationShort(result.ttlMs);
++  const usedTokensText = result.usedTokens > 0 ? formatCompactTokens(result.usedTokens) : null;
++  const smartLimitText = formatCompactTokens(result.modelProfile.smartMaxTokens);
++  const compactLimitText = formatCompactTokens(result.modelProfile.compactAtTokens);
++  const handoffLimitText = formatCompactTokens(result.modelProfile.handoffAtTokens);
++  const coldWarnText = formatCompactTokens(result.modelProfile.coldQuotaWarnTokens);
++  const maxCompacts = result.modelProfile.maxCompactionsBeforeHandoff;
++  const canSettleAndContinue = onSettleAndContinueInNewThread !== undefined && !signal.isWorking;
++
++  const copyText = (id: string, text: string) => {
++    void navigator.clipboard?.writeText(text).then(() => {
++      setCopiedId(id);
++      window.setTimeout(() => {
++        setCopiedId((current) => (current === id ? null : current));
++      }, 1600);
++    });
++  };
++
++  const insertDraft = (text: string) => {
++    if (!onInsertPrompt) return;
++    onInsertPrompt(text);
++    setOpen(false);
++  };
++
++  const triggerSettleAndContinue = (promptText: string) => {
++    if (!onSettleAndContinueInNewThread || isSettling) return;
++    setIsSettling(true);
++    setOpen(false);
++    void Promise.resolve(onSettleAndContinueInNewThread(promptText)).finally(() => {
++      setIsSettling(false);
++    });
++  };
++
++  const recToneClass =
++    result.recommendation.kind === "handoff_cold"
++      ? "border-error/25 bg-error-surface"
++      : result.recommendation.kind === "compact_while_warm" ||
++          result.recommendation.kind === "handoff_after_compacts" ||
++          result.recommendation.kind === "handoff_before_expiry" ||
++          result.recommendation.kind === "handoff_on_switch"
++        ? "border-warning/30 bg-warning-surface"
++        : result.recommendation.kind === "handoff_optional"
++          ? "border-info/25 bg-info/10"
++          : "border-success/25 bg-success/10";
++
++  return (
++    <Popover open={open} onOpenChange={setOpen}>
++      <PopoverTrigger
++        render={
++          <button
++            type="button"
++            data-slot="prompt-cache-advisor-pill"
++            aria-label={gt`Prompt cache status: ${{ label: pill.label }}. Click for compact vs handoff advice.`}
++            className={cn(
++              "inline-flex h-6 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-transparent px-2 text-2xs font-medium whitespace-nowrap transition-colors select-none",
++              pill.buttonClass,
++            )}
++          >
++            <span className={cn("size-1.5 shrink-0 rounded-full", pill.dotClass)} aria-hidden />
++            <span className="tabular-nums">{pill.label}</span>
++          </button>
++        }
++      />
++
++      <PopoverPopup side="top" align="start" sideOffset={8} padding="none" width="md">
++        <div className="flex flex-col gap-3 p-3 text-xs">
++          {/* Header */}
++          <div className="flex items-start justify-between gap-2">
++            <div className="flex min-w-0 items-center gap-2">
++              {pill.icon === "ready" ? (
++                <ArrowUpRightIcon className="size-4 shrink-0 text-success" aria-hidden />
++              ) : pill.icon === "warm" ? (
++                <FlameIcon className="size-4 shrink-0 text-success" aria-hidden />
++              ) : pill.icon === "expiring" ? (
++                <TimerIcon className="size-4 shrink-0 text-warning" aria-hidden />
++              ) : pill.icon === "fresh" ? (
++                <RotateCcwIcon className="size-4 shrink-0 text-info" aria-hidden />
++              ) : (
++                <SnowflakeIcon className="size-4 shrink-0 text-info" aria-hidden />
++              )}
++              <div className="min-w-0">
++                <div className="truncate leading-tight font-semibold text-foreground">
++                  <T>
++                    Context Cache · <Var>{modelProfileLabel}</Var>
++                  </T>
++                </div>
++                <div className="text-2xs text-muted-foreground tabular-nums">
++                  {result.state === "warm" || result.state === "expiring" ? (
++                    result.confidence === "exact" ? (
++                      <T>
++                        Expires in{" "}
++                        <span className="font-medium text-foreground">
++                          <Var>{remainingText}</Var>
++                        </span>
++                      </T>
++                    ) : (
++                      <T>
++                        Est. expires in{" "}
++                        <span className="font-medium text-foreground">
++                          <Var>{remainingText}</Var>
++                        </span>
++                      </T>
++                    )
++                  ) : result.state === "cold" ? (
++                    <T>
++                      Expired{" "}
++                      <span className="font-medium text-foreground">
++                        <Var>{expiredAgoText}</Var>
++                      </span>{" "}
++                      ago
++                    </T>
++                  ) : result.state === "invalidated" ? (
++                    <T>Prefix invalidated by model or provider change</T>
++                  ) : result.state === "working" ? (
++                    <T>Turn currently running</T>
++                  ) : (
++                    <T>Fresh session armed</T>
++                  )}
++                </div>
++              </div>
++            </div>
++
++            <span className="shrink-0 rounded border border-border/70 bg-muted/50 px-1.5 py-0.5 text-3xs font-medium text-muted-foreground">
++              {result.confidence === "exact" ? <T>Exact TTL</T> : <T>Est. TTL</T>}
++            </span>
++          </div>
++
++          {/* Metrics Grid + Model Threshold Guide */}
++          <div className="flex flex-col gap-1.5 rounded-md border border-border/60 bg-muted/25 p-2">
++            <div className="grid grid-cols-4 gap-1.5">
++              <div>
++                <div className="text-3xs text-muted-foreground">
++                  <T>Context</T>
++                </div>
++                <div className="font-medium text-foreground tabular-nums">
++                  {usedTokensText ?? "-"}
++                  {usedPct !== null ? (
++                    <span className="text-muted-foreground"> ({usedPct}%)</span>
++                  ) : null}
++                </div>
++              </div>
++              <div>
++                <div className="text-3xs text-muted-foreground">
++                  <T>Zone</T>
++                </div>
++                <div
++                  className={cn(
++                    "font-medium",
++                    result.loadTier === "critical"
++                      ? "text-error"
++                      : result.loadTier === "heavy"
++                        ? "text-warning"
++                        : result.loadTier === "watch"
++                          ? "text-info"
++                          : "text-success",
++                  )}
++                >
++                  {loadTierLabel}
++                </div>
++              </div>
++              <div>
++                <div className="text-3xs text-muted-foreground">
++                  <T>Cache Hit</T>
++                </div>
++                <div className="font-medium text-foreground tabular-nums">
++                  {cacheHitPct !== null ? `${cacheHitPct}%` : "-"}
++                </div>
++              </div>
++              <div>
++                <div className="text-3xs text-muted-foreground">
++                  {signal.supportsNativeCompact ? <T>Compacts</T> : <T>TTL</T>}
++                </div>
++                <div
++                  className={cn(
++                    "font-medium tabular-nums",
++                    signal.supportsNativeCompact && result.compactionCapReached
++                      ? "text-warning"
++                      : "text-foreground",
++                  )}
++                >
++                  {signal.supportsNativeCompact
++                    ? `${result.compactionCount}/${maxCompacts}`
++                    : ttlText}
++                </div>
++              </div>
++            </div>
++
++            <div className="border-t border-border/40 pt-1 text-3xs text-muted-foreground tabular-nums">
++              {signal.supportsNativeCompact ? (
++                <T>
++                  <Var>{modelProfileLabel}</Var>: Smart &lt;<Var>{smartLimitText}</Var> · Compact{" "}
++                  <Var>{compactLimitText}</Var> (≤<Var>{maxCompacts}</Var>×) · Handoff{" "}
++                  <Var>{handoffLimitText}</Var>+ · TTL <Var>{ttlText}</Var>
++                </T>
++              ) : (
++                <T>
++                  <Var>{modelProfileLabel}</Var>: Smart &lt;<Var>{smartLimitText}</Var> · Handoff{" "}
++                  <Var>{compactLimitText}</Var>+ · Cold notice <Var>{coldWarnText}</Var>+
++                </T>
++              )}
++            </div>
++          </div>
++
++          {/* Recommendation Card */}
++          <div className={cn("flex flex-col gap-1.5 rounded-md border p-2.5", recToneClass)}>
++            <div className="flex items-center justify-between gap-2">
++              <span className="text-3xs font-semibold tracking-wide text-muted-foreground uppercase">
++                <T>Recommendation</T>
++              </span>
++              <span className="rounded-full bg-background/70 px-2 py-0.5 text-3xs font-semibold text-foreground">
++                {copy.badge}
++              </span>
++            </div>
++            <div className="leading-snug font-medium text-foreground">{copy.headline}</div>
++            <p className="text-2xs leading-relaxed text-muted-foreground">{copy.reason}</p>
++            {copy.secondaryNote ? (
++              <p className="border-t border-border/40 pt-1.5 text-2xs leading-relaxed text-muted-foreground/90">
++                {copy.secondaryNote}
++              </p>
++            ) : null}
++          </div>
++
++          {/* Manual-only Action Helpers */}
++          <div className="flex flex-col gap-1.5">
++            <div className="text-3xs font-medium tracking-wide text-muted-foreground uppercase">
++              <T>Guided actions (never auto-sends)</T>
++            </div>
++
++            <div className="flex flex-wrap gap-1.5">
++              {result.handoffReady && canSettleAndContinue ? (
++                <>
++                  <button
++                    type="button"
++                    disabled={isSettling}
++                    onClick={() => triggerSettleAndContinue(result.continuationPrompt)}
++                    className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-success/40 bg-success/15 px-2.5 py-1 text-2xs font-semibold text-foreground transition-colors hover:bg-success/25 disabled:opacity-50"
++                  >
++                    <ArrowUpRightIcon className="size-3.5 text-success" aria-hidden />
++                    <T>Settle &amp; Continue in New Thread</T>
++                  </button>
++                  <button
++                    type="button"
++                    onClick={() => copyText("continuation", result.continuationPrompt)}
++                    className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-2 py-1 text-2xs font-medium text-foreground hover:bg-muted/70"
++                  >
++                    {copiedId === "continuation" ? (
++                      <CheckIcon className="size-3 text-success" aria-hidden />
++                    ) : (
++                      <ClipboardCopyIcon className="size-3" aria-hidden />
++                    )}
++                    {copiedId === "continuation" ? <T>Copied</T> : <T>Copy Continuation Prompt</T>}
++                  </button>
++                </>
++              ) : null}
++
++              {result.recommendation.highlightCompact && signal.supportsNativeCompact ? (
++                <>
++                  {onInsertPrompt ? (
++                    <button
++                      type="button"
++                      onClick={() => insertDraft("/compact")}
++                      className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-warning/30 bg-warning-surface px-2 py-1 text-2xs font-medium text-foreground hover:bg-warning/20"
++                    >
++                      <CornerDownLeftIcon className="size-3" aria-hidden />
++                      <T>Draft /compact</T>
++                    </button>
++                  ) : null}
++                  <button
++                    type="button"
++                    onClick={() => copyText("compact", "/compact")}
++                    className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-2 py-1 text-2xs font-medium text-foreground hover:bg-muted/70"
++                  >
++                    {copiedId === "compact" ? (
++                      <CheckIcon className="size-3 text-success" aria-hidden />
++                    ) : (
++                      <ClipboardCopyIcon className="size-3" aria-hidden />
++                    )}
++                    {copiedId === "compact" ? <T>Copied</T> : <T>Copy /compact</T>}
++                  </button>
++                </>
++              ) : null}
++
++              {onInsertPrompt ? (
++                <button
++                  type="button"
++                  onClick={() => insertDraft(HANDOFF_SKILL_PROMPT)}
++                  className={cn(
++                    "inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-1 text-2xs font-medium text-foreground transition-colors",
++                    !result.handoffReady && result.recommendation.highlightHandoff
++                      ? "border-primary/35 bg-primary/12 hover:bg-primary/20"
++                      : "border-border/70 bg-muted/40 hover:bg-muted/70",
++                  )}
++                >
++                  <CornerDownLeftIcon className="size-3" aria-hidden />
++                  <T>1. Draft Handoff</T>
++                </button>
++              ) : null}
++
++              <button
++                type="button"
++                onClick={() => copyText("handoff", HANDOFF_SKILL_PROMPT)}
++                className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-2 py-1 text-2xs font-medium text-foreground hover:bg-muted/70"
++              >
++                {copiedId === "handoff" ? (
++                  <CheckIcon className="size-3 text-success" aria-hidden />
++                ) : (
++                  <ClipboardCopyIcon className="size-3" aria-hidden />
++                )}
++                {copiedId === "handoff" ? <T>Copied</T> : <T>Copy Handoff Prompt</T>}
++              </button>
++
++              {!result.handoffReady && canSettleAndContinue ? (
++                <button
++                  type="button"
++                  disabled={isSettling}
++                  onClick={() => triggerSettleAndContinue(result.continuationPrompt)}
++                  className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-2 py-1 text-2xs font-medium text-foreground hover:bg-muted/70 disabled:opacity-50"
++                >
++                  <ArrowUpRightIcon className="size-3" aria-hidden />
++                  <T>2. Settle &amp; New Thread</T>
++                </button>
++              ) : null}
++
++              {result.recommendation.suggestZeroColdRead ? (
++                canSettleAndContinue ? (
++                  <button
++                    type="button"
++                    disabled={isSettling}
++                    onClick={() => triggerSettleAndContinue(ZERO_COLD_READ_HANDOFF_PROMPT)}
++                    className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-info/35 bg-info/12 px-2 py-1 text-2xs font-medium text-foreground hover:bg-info/20 disabled:opacity-50"
++                  >
++                    <ArrowUpRightIcon className="size-3 text-info" aria-hidden />
++                    <T>Settle &amp; Cold-Start New Thread</T>
++                  </button>
++                ) : (
++                  <button
++                    type="button"
++                    onClick={() => copyText("cold-start", ZERO_COLD_READ_HANDOFF_PROMPT)}
++                    className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-info/30 bg-info/12 px-2 py-1 text-2xs font-medium text-foreground hover:bg-info/20"
++                  >
++                    {copiedId === "cold-start" ? (
++                      <CheckIcon className="size-3 text-success" aria-hidden />
++                    ) : (
++                      <ClipboardCopyIcon className="size-3" aria-hidden />
++                    )}
++                    {copiedId === "cold-start" ? (
++                      <T>Copied for New Thread</T>
++                    ) : (
++                      <T>Copy Zero-Cold-Read (New Thread)</T>
++                    )}
++                  </button>
++                )
++              ) : null}
++            </div>
++          </div>
++
++          {/* TTL Calibration Controls */}
++          <div className="flex flex-col gap-1.5 border-t border-border/50 pt-2">
++            <div className="flex items-center justify-between gap-2">
++              <span className="text-3xs font-medium text-muted-foreground">
++                <T>
++                  <Var>{signal.providerLabel}</Var> TTL calibration
++                </T>
++              </span>
++              <span className="text-3xs text-muted-foreground">
++                {result.ttlSource === "server_expires_at" || result.ttlSource === "server_ttl" ? (
++                  <T>Using server TTL</T>
++                ) : result.ttlSource === "user_override" ? (
++                  <T>Custom override</T>
++                ) : (
++                  <T>Default estimate</T>
++                )}
++              </span>
++            </div>
++            <div className="flex flex-wrap gap-1">
++              <button
++                type="button"
++                onClick={() => setOverrideMs(null)}
++                className={cn(
++                  "cursor-pointer rounded border px-1.5 py-0.5 text-3xs font-medium transition-colors",
++                  overrideMs === null
++                    ? "border-foreground/30 bg-foreground/10 text-foreground"
++                    : "border-border/60 bg-transparent text-muted-foreground hover:text-foreground",
++                )}
++              >
++                <T>Auto</T>
++              </button>
++              {presets.map((preset) => (
++                <TtlPresetButton
++                  key={preset.id}
++                  preset={preset}
++                  active={overrideMs === preset.ms}
++                  onSelect={setOverrideMs}
++                />
++              ))}
++            </div>
++          </div>
++
++          {/* Ban-Safety Footer */}
++          <div className="flex items-center gap-1.5 border-t border-border/50 pt-2 text-3xs text-muted-foreground">
++            <ShieldCheckIcon className="size-3 shrink-0 text-success" aria-hidden />
++            <span>
++              <T>Read-only local state · Zero extra provider calls · Subscription-safe</T>
++            </span>
++          </div>
++        </div>
++      </PopoverPopup>
++    </Popover>
++  );
++}
++
++/** Compact cache status row rendered inside ThreadDetailsContext right under Context. */
++export function ThreadDetailsCacheRow({
++  signal,
++}: {
++  readonly signal: PromptCacheAdvisorSignal | null | undefined;
++}) {
++  const gt = useGT();
++  const { result } = usePromptCacheEvaluation(signal, false);
++  const pill = usePillPresentation(result);
++  const copy = useRecommendationCopy(result, signal);
++
++  if (!signal || !result || result.state === "none") return null;
++
++  const hitPct =
++    result.lastCacheHitRatio !== null ? Math.round(result.lastCacheHitRatio * 100) : null;
++
++  return (
++    <div className="col-span-3 grid h-6 grid-cols-subgrid items-center px-2.5 text-xs">
++      <span className="text-muted-foreground">
++        <T>Cache</T>
++      </span>
++      <span className="flex min-w-0 items-center gap-1.5">
++        <span className={cn("size-1.5 shrink-0 rounded-full", pill.dotClass)} aria-hidden />
++        <span className="truncate text-foreground/90">{pill.label}</span>
++      </span>
++      <span className="text-end whitespace-nowrap text-muted-foreground tabular-nums">
++        {hitPct !== null ? gt`${{ badge: copy.badge }} · ${{ hitPct }}% hit` : copy.badge}
++      </span>
++    </div>
++  );
++}
+diff --git a/apps/web/src/components/chat/ThreadDetailsPanel.tsx b/apps/web/src/components/chat/ThreadDetailsPanel.tsx
+index 321a0fc2..78865879 100644
+--- a/apps/web/src/components/chat/ThreadDetailsPanel.tsx
++++ b/apps/web/src/components/chat/ThreadDetailsPanel.tsx
+@@ -320,7 +320,10 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
+           ) : null,
+           context:
+             visible.context && props.usage.contextWindow ? (
+-              <ThreadDetailsContext usage={props.usage.contextWindow} />
++              <ThreadDetailsContext
++                usage={props.usage.contextWindow}
++                cacheSignal={props.usage.cacheSignal}
++              />
+             ) : null,
+           machineLoad: visible.machineLoad ? (
+             <ThreadDetailsMachineLoad environmentId={props.environmentId} />
+diff --git a/apps/web/src/components/chat/ThreadDetailsUsage.tsx b/apps/web/src/components/chat/ThreadDetailsUsage.tsx
+index 661987ce..f4168f2e 100644
+--- a/apps/web/src/components/chat/ThreadDetailsUsage.tsx
++++ b/apps/web/src/components/chat/ThreadDetailsUsage.tsx
+@@ -33,6 +33,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+ import { UsageAccessDialog } from "../usage/UsageAccessDialog";
+ import { formatContextWindowCompactionMessage } from "./compaction.logic";
+ import { ThreadDetailsSection } from "./ThreadDetailsSection";
++import { ThreadDetailsCacheRow, type PromptCacheAdvisorSignal } from "./PromptCacheAdvisor";
+ import {
+   nextPoolReset,
+   poolSources,
+@@ -52,6 +53,7 @@ export interface ThreadDetailsUsageInput {
+   readonly providers: readonly ServerProvider[];
+   readonly sources: UsageLimitSourceSnapshots;
+   readonly contextWindow: ContextWindowSnapshot | null;
++  readonly cacheSignal?: PromptCacheAdvisorSignal | null | undefined;
+ }
+ 
+ export type UsageTone = "error" | "warning" | null;
+@@ -182,7 +184,13 @@ function UsageAccessRow({
+ }
+ 
+ /** The thread's context window. The bar fills as context is used; the tick marks auto-compaction. */
+-export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowSnapshot }) {
++export function ThreadDetailsContext({
++  usage,
++  cacheSignal,
++}: {
++  readonly usage: ContextWindowSnapshot;
++  readonly cacheSignal?: PromptCacheAdvisorSignal | null | undefined;
++}) {
+   const maxTokens = usage.maxTokens != null && usage.maxTokens > 0 ? usage.maxTokens : null;
+   const used =
+     maxTokens !== null && usage.usedPercentage !== null
+@@ -250,6 +258,7 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
+             </>
+           }
+         />
++        <ThreadDetailsCacheRow signal={cacheSignal} />
+       </div>
+     </ThreadDetailsSection>
+   );
+diff --git a/apps/web/src/components/chat/useComposerSend.ts b/apps/web/src/components/chat/useComposerSend.ts
+index 6fde79ab..35cae8b5 100644
+--- a/apps/web/src/components/chat/useComposerSend.ts
++++ b/apps/web/src/components/chat/useComposerSend.ts
+@@ -1540,7 +1540,10 @@ export function useComposerSend(input: ComposerSendInput) {
+       composerRef.current?.resetCursorState();
+     }
+ 
+-    const title = deriveComposerSendTitle(sendSnapshot);
++    const preservedDraftTitle = isLocalDraftThread
++      ? draftThread?.preservedTitle?.trim() || null
++      : null;
++    const title = preservedDraftTitle ?? deriveComposerSendTitle(sendSnapshot);
+     const threadCreateModelSelection = createModelSelection(
+       ctxSelectedModelSelection.instanceId,
+       ctxSelectedModel || activeProjectDefaultModelSelection?.model || DEFAULT_MODEL,
+@@ -1672,7 +1675,7 @@ export function useComposerSend(input: ComposerSendInput) {
+             }),
+           },
+           modelSelection: ctxSelectedModelSelection,
+-          titleSeed: title,
++          ...(preservedDraftTitle ? {} : { titleSeed: title }),
+           runtimeMode,
+           interactionMode: DEFAULT_INTERACTION_MODE,
+           dispatchMode: turnDispatchMode,
+diff --git a/apps/web/src/components/chat/useThreadLifecycle.tsx b/apps/web/src/components/chat/useThreadLifecycle.tsx
+index 05e337b3..d3cedcea 100644
+--- a/apps/web/src/components/chat/useThreadLifecycle.tsx
++++ b/apps/web/src/components/chat/useThreadLifecycle.tsx
+@@ -791,6 +791,19 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
+       });
+     },
+   } satisfies ChatShortcutCommands;
++  const settleActiveThread = async () => {
++    if (
++      !activeThreadRef ||
++      !activeThreadShell ||
++      activeThreadSettled ||
++      !serverConfigLoaded ||
++      !threadTriagePermitted(environmentId)
++    ) {
++      return;
++    }
++    const result = await settleThread(activeThreadRef);
++    toastThreadActionFailure(m(msg("Failed to settle thread")))(result);
++  };
+   return {
+     shortcuts,
+     acknowledgeActiveThreadWoke,
+@@ -807,6 +820,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
+     onOpenRelatedThreadStable,
+     sendStandaloneCommand,
+     setBranchMismatchDismissTick,
++    settleActiveThread,
+     showBranchMismatchBanner,
+     threadStatusLine,
+   };
+diff --git a/apps/web/src/composerDraftStore.ts b/apps/web/src/composerDraftStore.ts
+index eda74bc6..341f09ef 100644
+--- a/apps/web/src/composerDraftStore.ts
++++ b/apps/web/src/composerDraftStore.ts
+@@ -443,6 +443,7 @@ const PersistedDraftThreadState = Schema.Struct({
+   ),
+   worktreeRepositories: Schema.optionalKey(Schema.Array(Schema.String)),
+   group: Schema.optionalKey(ThreadGroup),
++  preservedTitle: Schema.optionalKey(Schema.String),
+   promotedTo: Schema.optionalKey(
+     Schema.NullOr(
+       Schema.Struct({
+@@ -553,6 +554,8 @@ export interface DraftSessionState {
+    * own draft for the project: it is never the one an ordinary New thread opens.
+    */
+   group?: ThreadGroup;
++  /** Custom title carried over from a settled handoff thread (skips auto-title regeneration). */
++  preservedTitle?: string;
+   promotedTo?: ScopedThreadRef | null;
+ }
+ 
+@@ -632,6 +635,8 @@ interface ComposerDraftStoreState {
+       checkoutPullRequest?: DraftCheckoutPullRequest | null;
+       /** Omitted keeps the draft's group. */
+       group?: ThreadGroup | null;
++      /** Custom title preserved on first send without auto-title regeneration. */
++      preservedTitle?: string | null;
+     },
+   ) => void;
+   setProjectDraftThreadId: (
+@@ -668,6 +673,7 @@ interface ComposerDraftStoreState {
+       loadBalancedEnvironmentId?: EnvironmentId | null;
+       checkoutPullRequest?: DraftCheckoutPullRequest | null;
+       worktreeRepositories?: ReadonlyArray<string> | null;
++      preservedTitle?: string | null;
+     },
+   ) => void;
+   clearProjectDraftThreadId: (projectRef: ScopedProjectRef) => void;
+@@ -1793,6 +1799,7 @@ function createDraftThreadState(
+     loadBalancedEnvironmentId?: EnvironmentId | null;
+     checkoutPullRequest?: DraftCheckoutPullRequest | null;
+     group?: ThreadGroup | null;
++    preservedTitle?: string | null;
+   },
+ ): DraftThreadState {
+   const projectChanged =
+@@ -1823,6 +1830,11 @@ function createDraftThreadState(
+     projectChanged,
+   );
+   const group = options?.group === undefined ? existingThread?.group : options.group;
++  const rawPreservedTitle =
++    options?.preservedTitle === undefined
++      ? existingThread?.preservedTitle
++      : (options.preservedTitle ?? undefined);
++  const preservedTitle = rawPreservedTitle?.trim() || undefined;
+   return {
+     threadId,
+     environmentId: projectRef.environmentId,
+@@ -1855,6 +1867,7 @@ function createDraftThreadState(
+       ? { worktreeRepositories: existingThread.worktreeRepositories }
+       : {}),
+     ...(group ? { group } : {}),
++    ...(preservedTitle ? { preservedTitle } : {}),
+     promotedTo: null,
+   };
+ }
+@@ -1920,6 +1933,7 @@ function draftThreadsEqual(left: DraftThreadState | undefined, right: DraftThrea
+     worktreeRepositoriesEqual(left.worktreeRepositories, right.worktreeRepositories) &&
+     left.group?.id === right.group?.id &&
+     left.group?.name === right.group?.name &&
++    left.preservedTitle === right.preservedTitle &&
+     scopedThreadRefsEqual(left.promotedTo, right.promotedTo)
+   );
+ }
+@@ -2911,6 +2925,9 @@ function toHydratedDraftThreadState(
+       ? { worktreeRepositories: persistedDraftThread.worktreeRepositories }
+       : {}),
+     ...(persistedDraftThread.group ? { group: persistedDraftThread.group } : {}),
++    ...(persistedDraftThread.preservedTitle
++      ? { preservedTitle: persistedDraftThread.preservedTitle }
++      : {}),
+     promotedTo: persistedDraftThread.promotedTo
+       ? scopeThreadRef(
+           persistedDraftThread.promotedTo.environmentId as EnvironmentId,
+@@ -3182,6 +3199,10 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
+                   ? undefined
+                   : existing.worktreeRepositories
+                 : (options.worktreeRepositories ?? undefined);
++            const nextPreservedTitle =
++              options.preservedTitle === undefined
++                ? existing.preservedTitle
++                : options.preservedTitle?.trim() || undefined;
+             const nextDraftThread: DraftThreadState = {
+               threadId: existing.threadId,
+               environmentId: nextProjectRef.environmentId,
+@@ -3211,6 +3232,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
+               ...(checkoutPullRequest ? { checkoutPullRequest } : {}),
+               ...(worktreeRepositories ? { worktreeRepositories } : {}),
+               ...(existing.group ? { group: existing.group } : {}),
++              ...(nextPreservedTitle !== undefined ? { preservedTitle: nextPreservedTitle } : {}),
+               promotedTo: existing.promotedTo ?? null,
+             };
+             const isUnchanged =
+@@ -3235,6 +3257,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
+                 nextDraftThread.worktreeRepositories,
+                 existing.worktreeRepositories,
+               ) &&
++              nextDraftThread.preservedTitle === existing.preservedTitle &&
+               scopedThreadRefsEqual(nextDraftThread.promotedTo, existing.promotedTo);
+             if (isUnchanged) {
+               return state;
+diff --git a/apps/web/src/hooks/useHandleNewThread.ts b/apps/web/src/hooks/useHandleNewThread.ts
+index 76cb8494..50637e44 100644
+--- a/apps/web/src/hooks/useHandleNewThread.ts
++++ b/apps/web/src/hooks/useHandleNewThread.ts
+@@ -114,6 +114,8 @@ export function createNewThreadHandler(router: AnyRouter) {
+       replace?: boolean;
+       /** Composer text for the draft, set before it shows. A draft with user text keeps it. */
+       prompt?: string;
++      /** Explicit title to keep on first send (skips auto-title regeneration). */
++      preservedTitle?: string | null;
+       /**
+        * Opens the project's draft for this thread group, which joins the group when sent. It is
+        * never the project's ordinary draft, and an ordinary call never opens or changes it.
+@@ -353,6 +355,7 @@ export function createNewThreadHandler(router: AnyRouter) {
+             ...(carryInteractionMode ? { interactionMode: carryInteractionMode } : {}),
+             // Also takes the group's current name.
+             ...(group ? { group } : {}),
++            preservedTitle: options?.preservedTitle ?? null,
+           },
+         );
+         const opened = {
+@@ -400,6 +403,9 @@ export function createNewThreadHandler(router: AnyRouter) {
+         runtimeMode: latestActiveDraftThread.runtimeMode,
+         interactionMode: latestActiveDraftThread.interactionMode,
+         ...pickExplicitWorkspaceOptions(options),
++        ...(options?.preservedTitle !== undefined
++          ? { preservedTitle: options.preservedTitle }
++          : {}),
+       });
+       seedPrompt(currentRouteTarget.draftId);
+       return Promise.resolve({
+@@ -427,6 +433,7 @@ export function createNewThreadHandler(router: AnyRouter) {
+         runtimeMode: defaultRuntimeMode,
+         ...(carryInteractionMode ? { interactionMode: carryInteractionMode } : {}),
+         ...(group ? { group } : {}),
++        ...(options?.preservedTitle ? { preservedTitle: options.preservedTitle } : {}),
+       });
+       applyStickyState(draftId);
+       const modelSelectionOverride = resolveModelSelectionOverride(draftId);

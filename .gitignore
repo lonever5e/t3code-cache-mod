@@ -1,0 +1,10 @@
+# Downloaded pre-built frontend bundle (fetched from GitHub Releases by update.ps1 / update.sh)
+frontend-dist/
+.installed-version
+.tmp-update/
+dist-release/
+*.zip
+
+# OS files
+.DS_Store
+Thumbs.db
