@@ -153,8 +153,13 @@ try {
     "$Notes`n`nBuilt for T3 Code v$BaseT3Version. Run ``t3mod-update`` on any device to install."
   }
 
-  $existingRelease = gh release view $Tag 2>$null
-  if ($LASTEXITCODE -eq 0) {
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  gh release view $Tag *> $null
+  $releaseExists = ($LASTEXITCODE -eq 0)
+  $ErrorActionPreference = $prevEap
+
+  if ($releaseExists) {
     Write-Host "Updating existing GitHub Release $Tag..."
     gh release upload $Tag $zipPath $manifestPath --clobber
   } else {
