@@ -2869,8 +2869,61 @@ index 05e337b3..d3cedcea 100644
      showBranchMismatchBanner,
      threadStatusLine,
    };
+diff --git a/apps/web/src/components/sidebar/SidebarDraftBlock.tsx b/apps/web/src/components/sidebar/SidebarDraftBlock.tsx
+index c4b360f0..0c3ad048 100644
+--- a/apps/web/src/components/sidebar/SidebarDraftBlock.tsx
++++ b/apps/web/src/components/sidebar/SidebarDraftBlock.tsx
+@@ -124,6 +124,7 @@ export function draftTerminalLabel(
+ 
+ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
+   draftId: DraftId;
++  preservedTitle: string | null;
+   composer: ComposerThreadDraftState | null;
+   terminalLabel: string | null;
+   project: ProjectFaviconProject | null;
+@@ -167,18 +168,21 @@ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
+     composer.terminalContexts.length +
+     composer.previewAnnotations.length +
+     composer.reviewComments.length;
++  const preservedTitle = props.preservedTitle?.trim() ?? "";
+   const preview =
+-    promptPreview.length > 0
+-      ? promptPreview
+-      : attachmentCount === 0 && props.terminalLabel !== null
+-        ? props.terminalLabel
+-        : gt`${plural(
+-            { count: attachmentCount },
+-            {
+-              one: part`${{ count: attachmentCount }} attachment`,
+-              other: part`${{ count: attachmentCount }} attachments`,
+-            },
+-          )}`;
++    preservedTitle.length > 0
++      ? preservedTitle
++      : promptPreview.length > 0
++        ? promptPreview
++        : attachmentCount === 0 && props.terminalLabel !== null
++          ? props.terminalLabel
++          : gt`${plural(
++              { count: attachmentCount },
++              {
++                one: part`${{ count: attachmentCount }} attachment`,
++                other: part`${{ count: attachmentCount }} attachments`,
++              },
++            )}`;
+   const accessibility = resolveSidebarRowAccessibility({
+     title: preview,
+     statusLabel: gt`Unsent draft`,
+@@ -384,6 +388,7 @@ export const SidebarDraftBlock = memo(function SidebarDraftBlock(props: {
+           <SidebarDraftRow
+             key={draftId}
+             draftId={draftId}
++            preservedTitle={session.preservedTitle ?? null}
+             composer={composer}
+             terminalLabel={draftTerminalLabel(session, props.terminalLabels)}
+             project={props.projectByKey.get(projectKey) ?? null}
 diff --git a/apps/web/src/composerDraftStore.ts b/apps/web/src/composerDraftStore.ts
-index eda74bc6..341f09ef 100644
+index eda74bc6..617bf002 100644
 --- a/apps/web/src/composerDraftStore.ts
 +++ b/apps/web/src/composerDraftStore.ts
 @@ -443,6 +443,7 @@ const PersistedDraftThreadState = Schema.Struct({
@@ -2943,7 +2996,18 @@ index eda74bc6..341f09ef 100644
      scopedThreadRefsEqual(left.promotedTo, right.promotedTo)
    );
  }
-@@ -2911,6 +2925,9 @@ function toHydratedDraftThreadState(
+@@ -2115,6 +2129,10 @@ function normalizePersistedDraftThreads(
+             }
+           : {}),
+         ...(isThreadGroup(candidateDraftThread.group) ? { group: candidateDraftThread.group } : {}),
++        ...(typeof candidateDraftThread.preservedTitle === "string" &&
++        candidateDraftThread.preservedTitle.trim().length > 0
++          ? { preservedTitle: candidateDraftThread.preservedTitle.trim() }
++          : {}),
+         promotedTo,
+       };
+     }
+@@ -2911,6 +2929,9 @@ function toHydratedDraftThreadState(
        ? { worktreeRepositories: persistedDraftThread.worktreeRepositories }
        : {}),
      ...(persistedDraftThread.group ? { group: persistedDraftThread.group } : {}),
@@ -2953,7 +3017,7 @@ index eda74bc6..341f09ef 100644
      promotedTo: persistedDraftThread.promotedTo
        ? scopeThreadRef(
            persistedDraftThread.promotedTo.environmentId as EnvironmentId,
-@@ -3182,6 +3199,10 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
+@@ -3182,6 +3203,10 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                    ? undefined
                    : existing.worktreeRepositories
                  : (options.worktreeRepositories ?? undefined);
@@ -2964,7 +3028,7 @@ index eda74bc6..341f09ef 100644
              const nextDraftThread: DraftThreadState = {
                threadId: existing.threadId,
                environmentId: nextProjectRef.environmentId,
-@@ -3211,6 +3232,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
+@@ -3211,6 +3236,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                ...(checkoutPullRequest ? { checkoutPullRequest } : {}),
                ...(worktreeRepositories ? { worktreeRepositories } : {}),
                ...(existing.group ? { group: existing.group } : {}),
@@ -2972,7 +3036,7 @@ index eda74bc6..341f09ef 100644
                promotedTo: existing.promotedTo ?? null,
              };
              const isUnchanged =
-@@ -3235,6 +3257,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
+@@ -3235,6 +3261,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                  nextDraftThread.worktreeRepositories,
                  existing.worktreeRepositories,
                ) &&
