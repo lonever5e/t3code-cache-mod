@@ -135,6 +135,172 @@ index 43b91ff6..8eaf46fb 100644
                    }}
                    taskList={detailsTaskList}
                  />
+diff --git a/apps/web/src/components/Sidebar.browser.test.tsx b/apps/web/src/components/Sidebar.browser.test.tsx
+index 25f498b9..361af242 100644
+--- a/apps/web/src/components/Sidebar.browser.test.tsx
++++ b/apps/web/src/components/Sidebar.browser.test.tsx
+@@ -57,6 +57,9 @@ import { useThreadSelectionStore } from "../threadSelectionStore";
+ import { useUiStateStore } from "../uiStateStore";
+ import type { Project } from "../types";
+ import Sidebar from "./Sidebar";
++import { ThreadGroupDialogHost } from "./ThreadGroupDialog";
++import { useEmptyThreadGroups } from "../emptyThreadGroupStore";
++import { readEnvironmentScope } from "../state/session";
+ import { THREAD_JUMP_HINT_SHOW_DELAY_MS } from "./Sidebar.logic";
+ import { SortableThreadRow } from "./sidebar/SidebarThreadRow";
+ import { SidebarProvider } from "./ui/sidebar";
+@@ -1365,3 +1368,123 @@ describe("sidebar thread group collapse", () => {
+     expect(heading("active").getAttribute("aria-expanded")).toBe("true");
+   });
+ });
++
++describe("sidebar nested thread groups (mod)", () => {
++  it("nests groups by path and creates an empty subgroup from the group menu", async () => {
++    using stack = new DisposableStack();
++    for (const key of ["t3code:sidebar:collapsed-groups", "t3code:mod:empty-thread-groups"]) {
++      const previous = window.localStorage.getItem(key);
++      stack.defer(() =>
++        previous === null
++          ? window.localStorage.removeItem(key)
++          : window.localStorage.setItem(key, previous),
++      );
++      window.localStorage.removeItem(key);
++    }
++    useEmptyThreadGroups.setState({ groups: [] });
++    stack.defer(() => useEmptyThreadGroups.setState({ groups: [] }));
++    // The fixture machine grants the operate scope, as a signed-in desktop does.
++    const scopeSpy = vi.mocked(readEnvironmentScope).mockReturnValue(true);
++    stack.defer(() => scopeSpy.mockRestore());
++    const style = document.createElement("style");
++    style.textContent = appCss;
++    document.head.append(style);
++    stack.defer(() => style.remove());
++    document.documentElement.classList.add("dark");
++    stack.defer(() => document.documentElement.classList.remove("dark"));
++    await page.viewport(760, 600);
++
++    const proj = project("t3code");
++    const backend = { id: "g-backend", name: "Backend" };
++    const auth = { id: "g-auth", name: "Backend / Auth" };
++    const docs = { id: "g-docs", name: "Docs" };
++    const thread = (id: string, title: string, group?: { id: string; name: string }) =>
++      makeThreadFixture({
++        environmentId: proj.environmentId,
++        id: ThreadId.make(id),
++        projectId: proj.id,
++        title,
++        ...(group ? { group } : {}),
++      });
++    vi.mocked(useProjects).mockReturnValue([proj]);
++    vi.mocked(useQuietThreadShells).mockReturnValue([
++      thread("t1", "Fix OAuth race", backend),
++      thread("t2", "Token refresh", auth),
++      thread("t3", "Rate limiter", backend),
++      thread("t4", "Write README", docs),
++      thread("t5", "Loose thread"),
++    ]);
++    vi.mocked(useServerConfigs).mockReturnValue(
++      new Map([
++        [proj.environmentId, { environment: { environmentId: proj.environmentId } } as never],
++      ]),
++    );
++    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
++    vi.mocked(useHandleNewThread).mockReturnValue({
++      activeDraftThread: null,
++      activeThread: null,
++      defaultProjectRef: { environmentId: proj.environmentId, projectId: proj.id },
++      defaultProjectFallbackReady: true,
++      handleNewThread: vi.fn().mockResolvedValue(null),
++      routeDraftId: null,
++      routeThreadRef: null,
++    });
++
++    await using screen = await render(
++      <SidebarProvider>
++        <div className="flex h-[560px] w-72 min-w-0 flex-col overflow-hidden">
++          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
++        </div>
++        <ThreadGroupDialogHost />
++      </SidebarProvider>,
++    );
++    const heading = (id: string) =>
++      screen.container.querySelector<HTMLButtonElement>(
++        `button[data-sidebar-row="group:active:${id}"]`,
++      );
++    await expect.poll(() => heading("g-auth")?.textContent).toContain("Auth");
++    // The child lists right after its parent's threads, ahead of the other family.
++    const order = [...screen.container.querySelectorAll("[data-sidebar-row]")].map((el) =>
++      el.getAttribute("data-sidebar-row"),
++    );
++    expect(order.indexOf("group:active:g-auth")).toBeGreaterThan(
++      order.indexOf("group:active:g-backend"),
++    );
++    expect(order.indexOf("group:active:g-auth")).toBeLessThan(order.indexOf("group:active:g-docs"));
++    await page.screenshot({ path: "nested-groups/01-sidebar.png" });
++
++    const actions = screen.container.querySelector<HTMLButtonElement>(
++      '[data-sidebar-action-for="group:active:g-backend"]',
++    )!;
++    await userEvent.click(actions);
++    const newSubgroup = page.getByRole("menuitem", { name: /New subgroup/ });
++    await expect.element(newSubgroup).toBeVisible();
++    await page.screenshot({ path: "nested-groups/02-menu.png" });
++    await newSubgroup.click();
++
++    const input = page.getByRole("textbox", { name: "Subgroup name" });
++    await expect.element(input).toBeVisible();
++    await expect.element(page.getByText("Backend /", { exact: true })).toBeVisible();
++    await userEvent.type(input, "Billing");
++    await page.screenshot({ path: "nested-groups/03-dialog.png" });
++    await page.getByRole("button", { name: "Create subgroup" }).click();
++
++    // The empty subgroup shows at once, under Backend and after its existing subgroup.
++    await expect
++      .poll(() =>
++        [...screen.container.querySelectorAll("button[data-sidebar-row^='group:active:']")].some(
++          (el) => el.textContent?.includes("Billing"),
++        ),
++      )
++      .toBe(true);
++    const stored = useEmptyThreadGroups.getState().groups;
++    expect(stored.map((entry) => entry.group.name)).toEqual(["Backend / Billing"]);
++    const billingRow = `group:active:${stored[0]!.group.id}`;
++    const after = [...screen.container.querySelectorAll("[data-sidebar-row]")].map((el) =>
++      el.getAttribute("data-sidebar-row"),
++    );
++    expect(after.indexOf(billingRow)).toBeGreaterThan(after.indexOf("group:active:g-auth"));
++    expect(after.indexOf(billingRow)).toBeLessThan(after.indexOf("group:active:g-docs"));
++    await page.screenshot({ path: "nested-groups/04-created.png" });
++  });
++});
+diff --git a/apps/web/src/components/Sidebar.logic.test.ts b/apps/web/src/components/Sidebar.logic.test.ts
+index 9b98c032..73f2c911 100644
+--- a/apps/web/src/components/Sidebar.logic.test.ts
++++ b/apps/web/src/components/Sidebar.logic.test.ts
+@@ -642,6 +642,23 @@ describe("Working shelf (beta)", () => {
+       ]);
+       const writable = new Set(keysById.keys());
+ 
++      // Mod: an empty group made in the sidebar lists a heading with no members.
++      it("a thread dropped on an empty group's heading joins it", () => {
++        const withEmpty: readonly SidebarListItem[] = [
++          marker("pinned-header"),
++          marker("pinned-divider"),
++          heading("G"),
++          member("g1", "G"),
++          heading("E"),
++          row("a", "active"),
++          row("b", "active"),
++          marker("settled-header"),
++        ];
++        expect(resolveSidebarDropTarget(withEmpty, "a", "heading:E")?.group).toBe("E");
++        expect(resolveSidebarDropTarget(withEmpty, "b", "heading:E")?.group).toBe("E");
++        expect(resolveSidebarDropTarget(withEmpty, "g1", "heading:E")?.group).toBe("E");
++      });
++
+       it.each([
+         { name: "under a heading", drag: "a", over: "g1", group: "G", order: "a g1 g2" },
+         { name: "between members", drag: "a", over: "g2", group: "G", order: "g1 a g2" },
 diff --git a/apps/web/src/components/Sidebar.logic.ts b/apps/web/src/components/Sidebar.logic.ts
 index 53b0697d..704da5b6 100644
 --- a/apps/web/src/components/Sidebar.logic.ts
@@ -149,10 +315,57 @@ index 53b0697d..704da5b6 100644
    | { readonly kind: "marker"; readonly marker: SidebarListMarker };
  
 diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
-index 2ed4e087..455b2091 100644
+index 2ed4e087..e99ce242 100644
 --- a/apps/web/src/components/Sidebar.tsx
 +++ b/apps/web/src/components/Sidebar.tsx
-@@ -2281,24 +2281,33 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -49,7 +49,7 @@ import {
+   THREAD_LIST_SETTLED_PAGE_COUNT,
+ } from "@t3tools/client-runtime/state/thread-list";
+ import { activeSortKeys, sortSettledThreads } from "@t3tools/client-runtime/state/thread-sort";
+-import { threadGroups } from "@t3tools/client-runtime/state/thread-groups";
++import { isGroupPathDescendant, threadGroups } from "@t3tools/client-runtime/state/thread-groups";
+ import {
+   filterSearchableThreads,
+   groupProjectIdsByEnvironment,
+@@ -279,6 +279,7 @@ import {
+   useComposerDraftStore,
+   usePromotingDraftThreadKeys,
+ } from "../composerDraftStore";
++import { pendingEmptyGroups, useEmptyThreadGroups } from "../emptyThreadGroupStore";
+ import { useShownThreadRouteTarget } from "../hooks/useShownThreadRouteTarget";
+ import {
+   SidebarSearchResultRow,
+@@ -1401,6 +1402,21 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+   });
+ 
+   const setThreadGroups = useSetThreadGroups();
++  // Mod: groups made in the sidebar that no thread is in yet.
++  const storedEmptyGroups = useEmptyThreadGroups((state) => state.groups);
++  const usedGroupIds = new Set(
++    threads.flatMap((thread) => (thread.group ? [thread.group.id] : [])),
++  );
++  const emptyGroups = pendingEmptyGroups(storedEmptyGroups, usedGroupIds);
++  const joinedEmptyGroupIds = storedEmptyGroups
++    .filter((entry) => usedGroupIds.has(entry.group.id))
++    .map((entry) => entry.group.id)
++    .join("\n");
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- an empty group a thread has joined now lives on the server, so its device-only copy is dropped
++  useEffect(() => {
++    if (joinedEmptyGroupIds === "") return;
++    useEmptyThreadGroups.getState().remove(new Set(joinedEmptyGroupIds.split("\n")));
++  }, [joinedEmptyGroupIds]);
+   const { outlines, groupOutlines, groupOutlinesByGroup, toggleGroup, orderedThreadKeys } =
+     useSidebarOutlines({
+       sections: [
+@@ -1413,6 +1429,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+       routeKey: routeRowThreadKey,
+       threadKeys: allOrderedThreadKeys,
+       settledThreads,
++      emptyGroups: projectFolders === null ? emptyGroups.map((entry) => entry.group) : [],
+     });
+   // Unpin group also covers pinned members the outline hides (other projects, snoozed, settled),
+   // since any of them would bring the group back to Pinned.
+@@ -2281,24 +2298,33 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      const rowsOf = (
        list: readonly EnvironmentThreadShell[],
        section: SidebarSection,
@@ -178,7 +391,7 @@ index 2ed4e087..455b2091 100644
 +            },
 +          ];
 +        });
-+      return list.flatMap((thread): SidebarListItem[] => {
++      const rows = list.flatMap((thread): SidebarListItem[] => {
          const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
          const outline = outlines.get(key);
          if (!outline) return [{ kind: "thread", key, section }];
@@ -199,15 +412,50 @@ index 2ed4e087..455b2091 100644
            {
              kind: "thread",
              key,
-@@ -2309,6 +2318,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2309,6 +2335,42 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
            },
          ];
        });
++      // Empty groups have no rows to lead, so each heading goes after the last row under its
++      // nearest listed parent, or after the grouped rows when no parent is listed.
++      const empties = [...groupOutlines.values()]
++        .filter((outline) => outline.section === section && outline.empty)
++        .toSorted((a, b) => a.group.name.localeCompare(b.group.name));
++      for (const outline of empties) {
++        const headings = headingsFor(outline);
++        if (headings.length === 0) continue;
++        const nameOf = (item: SidebarListItem) =>
++          item.kind === "thread"
++            ? outlines.get(item.key)?.group.name
++            : item.kind === "group"
++              ? groupOutlines.get(item.key)?.group.name
++              : undefined;
++        const parent = outline.ancestors.findLast((ancestor) =>
++          rows.some((item) => item.kind === "group" && item.key === ancestor.id),
++        );
++        let at: number;
++        if (parent) {
++          at = rows.findIndex((item) => item.kind === "group" && item.key === parent.id) + 1;
++          while (at < rows.length) {
++            const name = nameOf(rows[at]!);
++            const under =
++              name !== undefined &&
++              (name === parent.group.name || isGroupPathDescendant(name, parent.group.name));
++            if (!under) break;
++            at += 1;
++          }
++        } else {
++          at = rows.findIndex((item) => item.kind === "thread" && item.group === undefined);
++          if (at === -1) at = rows.length;
++        }
++        rows.splice(at, 0, ...headings);
++      }
++      return rows;
 +    };
      // Boring mode keeps a pinned open project or one the user filtered to, so it can start a thread.
      if (
        !hasProjectFolders &&
-@@ -2352,8 +2362,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2352,8 +2414,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
            item.key +
            (item.kind === "thread" && item.group
              ? ":" + item.group + (item.hidden ? ":hidden" : "")
@@ -218,7 +466,7 @@ index 2ed4e087..455b2091 100644
                : ""),
      )
      .join("\n");
-@@ -3764,6 +3774,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3764,6 +3826,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                : null
                            }
                            activeGroup={outline?.active}
@@ -226,7 +474,7 @@ index 2ed4e087..455b2091 100644
                            layout={rowLayout}
                            section={section}
                            navigationParent={
-@@ -3874,6 +3885,34 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3874,6 +3937,39 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                          const outline = groupOutlines.get(item.key);
                          if (!outline) continue;
                          const pinTargets = groupPinTargets(outline);
@@ -237,9 +485,14 @@ index 2ed4e087..455b2091 100644
 +                            : threads.filter(
 +                                (t) => t.group?.id === outline.group.id && t.archivedAt === null,
 +                              );
++                        // An empty group starts threads in the project it was made from.
++                        const emptyProjectRef = outline.empty
++                          ? (emptyGroups.find((entry) => entry.group.id === outline.group.id)
++                              ?.projectRef ?? null)
++                          : null;
 +                        const destinationsFor = () =>
 +                          threadGroupDestinations({
-+                            members: liveMembers(),
++                            members: emptyProjectRef ? [emptyProjectRef] : liveMembers(),
 +                            projectLabel: (projectRef) => {
 +                              const key =
 +                                `${projectRef.environmentId}:${projectRef.projectId}` as const;
@@ -261,7 +514,7 @@ index 2ed4e087..455b2091 100644
                          items.push(
                            <SidebarThreadGroup
                              key={outline.id}
-@@ -3891,7 +3930,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3891,7 +3987,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                              contextDrag={isContextDrag}
                              draggable={
                                (item.section === "pinned" || item.section === "active") &&
@@ -270,11 +523,12 @@ index 2ed4e087..455b2091 100644
 +                              // A heading in a nested tree moves only its own rows, so it stays put.
 +                              outline.depth === 0 &&
 +                              !outline.hasChildren &&
-+                              !outline.virtual
++                              !outline.virtual &&
++                              !outline.empty
                              }
                              timestampFormat={timestampFormat}
                              snoozeNow={snoozeNow}
-@@ -3911,44 +3954,34 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3911,44 +4012,54 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                  settleThreads(outline.members.map(threadShellKey));
                                }
                              }}
@@ -314,18 +568,38 @@ index 2ed4e087..455b2091 100644
 -                              if (checkThreadOperations(members))
 +                              const members = liveMembers();
 +                              if (!checkThreadOperations(members)) return;
++                              if (kind === "delete") {
++                                // Only an empty group (kept on this device) can be deleted outright.
++                                const doomed = new Set(
++                                  emptyGroups
++                                    .filter(
++                                      (entry) =>
++                                        entry.group.id === outline.group.id ||
++                                        isGroupPathDescendant(entry.group.name, outline.group.name),
++                                    )
++                                    .map((entry) => entry.group.id),
++                                );
++                                useEmptyThreadGroups.getState().remove(doomed);
++                                return;
++                              }
 +                              if (kind === "subgroup") {
 +                                const [destination] = destinationsFor();
                                  openThreadGroupDialog({
                                    kind,
                                    group: outline.group,
                                    threads: members,
-+                                  onCreate: destination
-+                                    ? (group) => {
-+                                        if (isMobile) setOpenMobile(false);
-+                                        void handleNewThread(destination.projectRef, { group });
-+                                      }
-+                                    : null,
++                                  onCreate: (group) => {
++                                    useEmptyThreadGroups.getState().add({
++                                      group,
++                                      projectRef: destination?.projectRef ?? null,
++                                      createdAt: new Date().toISOString(),
++                                    });
++                                    // Open the parent so the new subgroup shows.
++                                    for (const node of [...outline.ancestors, outline]) {
++                                      if (node.selfCollapsed)
++                                        toggleGroup(node.section, node.group.id);
++                                    }
++                                  },
                                  });
 +                                return;
 +                              }
@@ -338,7 +612,7 @@ index 2ed4e087..455b2091 100644
                            />,
                          );
 diff --git a/apps/web/src/components/ThreadGroupDialog.tsx b/apps/web/src/components/ThreadGroupDialog.tsx
-index edf211d7..77b16d38 100644
+index edf211d7..340af263 100644
 --- a/apps/web/src/components/ThreadGroupDialog.tsx
 +++ b/apps/web/src/components/ThreadGroupDialog.tsx
 @@ -2,10 +2,18 @@ import { randomUUID } from "../lib/utils";
@@ -362,45 +636,72 @@ index edf211d7..77b16d38 100644
  import { ListTreeIcon } from "lucide-react";
  import { useState } from "react";
  import { create } from "zustand";
-@@ -35,7 +43,15 @@ import { toastManager } from "./ui/toast";
+@@ -30,12 +38,21 @@ import {
+   DialogFooter,
+ } from "./ui/dialog";
+ import { Input } from "./ui/input";
++import { InputGroup, InputGroupAddon, InputGroupInput } from "./ui/input-group";
++import { useEmptyThreadGroups } from "../emptyThreadGroupStore";
+ import { toastManager } from "./ui/toast";
+ 
  type Thread = EnvironmentThreadShell;
  type Request =
    | { kind: "add"; threads: readonly Thread[] }
 -  | { kind: "rename" | "dissolve"; threads: readonly Thread[]; group: ThreadGroup };
 +  | { kind: "rename" | "dissolve"; threads: readonly Thread[]; group: ThreadGroup }
 +  | {
-+      /** A group nested under `group`. It starts with a new thread, as groups hold threads. */
++      /** A group nested under `group`. It shows at once, empty, until a thread joins it. */
 +      kind: "subgroup";
 +      threads: readonly Thread[];
 +      group: ThreadGroup;
-+      /** Opens a new thread draft in the subgroup. Null when no project can start one. */
-+      onCreate: ((group: ThreadGroup) => void) | null;
++      onCreate: (group: ThreadGroup) => void;
 +    };
  
  const useRequest = create<{ request: (Request & { key: string }) | null }>(() => ({
    request: null,
-@@ -71,8 +87,11 @@ export function ungrouped(threads: readonly Thread[]): GroupChange[] {
+@@ -64,6 +81,18 @@ export function ungrouped(threads: readonly Thread[]): GroupChange[] {
+   return threads.flatMap((thread) => (thread.group ? [{ thread, group: null }] : []));
+ }
+ 
++/** `groups` plus the empty groups made on this device that no thread is in yet. */
++function withEmptyGroups(groups: readonly ThreadGroup[]): ThreadGroup[] {
++  const ids = new Set(groups.map((group) => group.id));
++  return [
++    ...groups,
++    ...useEmptyThreadGroups
++      .getState()
++      .groups.map((entry) => entry.group)
++      .filter((group) => !ids.has(group.id)),
++  ];
++}
++
+ /**
+  * The groups a menu offers for `threads`, by name: each group that does not hold all of them.
+  * Null when a thread's machine has Thread groups off, so the menu has no group items.
+@@ -71,8 +100,13 @@ export function ungrouped(threads: readonly Thread[]): GroupChange[] {
  export function joinableGroups(threads: readonly Thread[]): ThreadGroup[] | null {
    if (!threads.every((thread) => readEnvironmentThreadGroupsEnabled(thread.environmentId)))
      return null;
 -  return [...threadGroups(filterVisibleThreadListThreads(readThreadShells())).values()]
 -    .map((members) => members[0]!.group!)
 +  return groupsWithAncestors(
-+    [...threadGroups(filterVisibleThreadListThreads(readThreadShells())).values()].map(
-+      (members) => members[0]!.group!,
++    withEmptyGroups(
++      [...threadGroups(filterVisibleThreadListThreads(readThreadShells())).values()].map(
++        (members) => members[0]!.group!,
++      ),
 +    ),
 +  )
      .filter((group) => threads.some((thread) => thread.group?.id !== group.id))
      .toSorted((a, b) => a.name.localeCompare(b.name));
  }
-@@ -113,19 +132,50 @@ function ThreadGroupDialog({ request, close }: { request: Request; close: () =>
+@@ -113,19 +147,54 @@ function ThreadGroupDialog({ request, close }: { request: Request; close: () =>
    const all = filterVisibleThreadListThreads(shells, {
      delegatedUnderParent: useDelegatedUnderParent(),
    });
 -  const groups = [...threadGroups(all).values()].map((members) => members[0]!.group!);
 +  // Parent paths with no group of their own are listed too, so typing one joins its stable id.
 +  const groups = groupsWithAncestors(
-+    [...threadGroups(all).values()].map((members) => members[0]!.group!),
++    withEmptyGroups([...threadGroups(all).values()].map((members) => members[0]!.group!)),
 +  ).toSorted((a, b) => a.name.localeCompare(b.name));
    const [name, setName] = useState(request.kind === "rename" ? request.group.name : "");
 +  const subgroupPrefix =
@@ -423,7 +724,8 @@ index edf211d7..77b16d38 100644
    const apply = async (target: ThreadGroup | null) => {
      setBusy(true);
 +    if (request.kind === "subgroup") {
-+      if (target) request.onCreate?.(target);
++      // A subgroup that exists already is just opened in the sidebar.
++      if (target) request.onCreate(target);
 +      close();
 +      return;
 +    }
@@ -442,13 +744,16 @@ index edf211d7..77b16d38 100644
 +        ];
 +      });
 +      await setGroups(changes);
++      useEmptyThreadGroups
++        .getState()
++        .renamePath({ id: request.group.id, from: request.group.name, to: target.name });
 +      close();
 +      return;
 +    }
      // A rename or ungroup covers every member, including threads a filter or the archive hides.
      const targets =
        request.kind === "add"
-@@ -138,17 +188,19 @@ function ThreadGroupDialog({ request, close }: { request: Request; close: () =>
+@@ -138,17 +207,19 @@ function ThreadGroupDialog({ request, close }: { request: Request; close: () =>
    const title =
      request.kind === "rename"
        ? gt`Rename group`
@@ -474,21 +779,17 @@ index edf211d7..77b16d38 100644
      );
    };
    return (
-@@ -177,7 +229,22 @@ function ThreadGroupDialog({ request, close }: { request: Request; close: () =>
+@@ -177,16 +248,41 @@ function ThreadGroupDialog({ request, close }: { request: Request; close: () =>
                <DialogDescription>
                  <T>Threads stay in their current lists.</T>
                </DialogDescription>
 -            ) : null}
 +            ) : request.kind === "subgroup" ? (
 +              <DialogDescription>
-+                {request.onCreate ? (
-+                  <T>
-+                    Nested under <Var>{request.group.name}</Var>. A new thread opens in it; the
-+                    subgroup appears once you send.
-+                  </T>
-+                ) : (
-+                  <T>No project here can start a thread in this group.</T>
-+                )}
++                <T>
++                  Creates an empty group inside <Var>{request.group.name}</Var>. Drag threads into
++                  it, or start one from its menu.
++                </T>
 +              </DialogDescription>
 +            ) : (
 +              <DialogDescription>
@@ -497,8 +798,24 @@ index edf211d7..77b16d38 100644
 +            )}
            </DialogHeader>
            <DialogPanel>
-             {removing ? null : (
-@@ -186,7 +253,7 @@ function ThreadGroupDialog({ request, close }: { request: Request; close: () =>
+-            {removing ? null : (
++            {removing ? null : request.kind === "subgroup" ? (
++              <InputGroup>
++                <InputGroupAddon className="max-w-[60%]">
++                  <span className="truncate text-muted-foreground">{subgroupPrefix.trimEnd()}</span>
++                </InputGroupAddon>
++                <InputGroupInput
++                  aria-label={gt`Subgroup name`}
++                  autoFocus
++                  placeholder={gt`Subgroup name`}
++                  value={name}
++                  maxLength={80 - subgroupPrefix.length}
++                  onChange={(event) => setName(event.target.value)}
++                />
++              </InputGroup>
++            ) : (
+               <Input
+                 aria-label={gt`Group name`}
                  autoFocus
                  placeholder={gt`Group name`}
                  value={name}
@@ -507,18 +824,14 @@ index edf211d7..77b16d38 100644
                  onChange={(event) => setName(event.target.value)}
                />
              )}
-@@ -217,14 +284,23 @@ function ThreadGroupDialog({ request, close }: { request: Request; close: () =>
+@@ -217,14 +313,19 @@ function ThreadGroupDialog({ request, close }: { request: Request; close: () =>
              <Button type="button" variant="outline" disabled={busy} onClick={close}>
                <T>Cancel</T>
              </Button>
 -            <Button type="submit" disabled={busy || (!removing && !name.trim())}>
 +            <Button
 +              type="submit"
-+              disabled={
-+                busy ||
-+                (!removing && (!name.trim() || fullName.length > 80)) ||
-+                (request.kind === "subgroup" && !request.onCreate)
-+              }
++              disabled={busy || (!removing && (!name.trim() || fullName.length > 80))}
 +            >
                {removing
                  ? title
@@ -3326,7 +3639,7 @@ index c4b360f0..0c3ad048 100644
              terminalLabel={draftTerminalLabel(session, props.terminalLabels)}
              project={props.projectByKey.get(projectKey) ?? null}
 diff --git a/apps/web/src/components/sidebar/SidebarThreadGroup.tsx b/apps/web/src/components/sidebar/SidebarThreadGroup.tsx
-index 2e6b6582..9cceca39 100644
+index 2e6b6582..da89cf17 100644
 --- a/apps/web/src/components/sidebar/SidebarThreadGroup.tsx
 +++ b/apps/web/src/components/sidebar/SidebarThreadGroup.tsx
 @@ -1,6 +1,12 @@
@@ -3343,7 +3656,7 @@ index 2e6b6582..9cceca39 100644
  import { canSnooze } from "@t3tools/client-runtime/state/thread-settled";
  import { resolveThreadCurrentPullRequestLink } from "@t3tools/client-runtime/thread-pull-requests";
  import type { TimestampFormat } from "@t3tools/contracts/settings";
-@@ -24,6 +30,7 @@ import {
+@@ -24,10 +30,12 @@ import {
    ChevronDownIcon,
    CircleCheckIcon,
    EllipsisIcon,
@@ -3351,7 +3664,12 @@ index 2e6b6582..9cceca39 100644
    PencilIcon,
    PinIcon,
    PinOffIcon,
-@@ -67,8 +74,26 @@ interface Outline {
+   SquarePenIcon,
++  Trash2Icon,
+   Undo2Icon,
+   UngroupIcon,
+ } from "lucide-react";
+@@ -67,8 +75,28 @@ interface Outline {
    readonly partial: boolean;
    readonly section: SidebarSection;
    readonly active: boolean;
@@ -3375,10 +3693,12 @@ index 2e6b6582..9cceca39 100644
 +  readonly ancestors: readonly Outline[];
 +  /** Headings directly or indirectly under this one in its section. */
 +  readonly hasChildren: boolean;
++  /** A group made in the sidebar that no thread is in yet (kept on this device). */
++  readonly empty: boolean;
  }
  
  function hasVisiblePullRequest(thread: Thread) {
-@@ -95,7 +120,8 @@ function collapseKey(section: SidebarSection, groupId: string) {
+@@ -95,37 +123,170 @@ function collapseKey(section: SidebarSection, groupId: string) {
    return startsCollapsed(section) ? `${section}:${groupId}` : groupId;
  }
  
@@ -3388,10 +3708,26 @@ index 2e6b6582..9cceca39 100644
  function sidebarOutlines(
    sections: ReadonlyArray<readonly [SidebarSection, readonly Thread[]]>,
    toggled: ReadonlySet<string>,
-@@ -103,29 +129,129 @@ function sidebarOutlines(
+   activeKey: string | null,
    settledThreads: readonly Thread[],
++  emptyGroups: readonly ThreadGroup[],
  ) {
    const result = new Map<string, Outline>();
++  // An empty group lists in Pinned when a group above it is pinned, else in Active.
++  const pinnedPaths = new Set(
++    [...threadGroups(sections.find(([section]) => section === "pinned")?.[1] ?? [])].map(
++      ([, members]) => groupPathKey(groupPathSegments(members[0]!.group!.name)),
++    ),
++  );
++  const emptyBySection = new Map<SidebarSection, ThreadGroup[]>();
++  for (const group of emptyGroups) {
++    const segments = groupPathSegments(group.name);
++    const pinned = segments.some((_, index) =>
++      pinnedPaths.has(groupPathKey(segments.slice(0, index + 1))),
++    );
++    const section: SidebarSection = pinned ? "pinned" : "active";
++    emptyBySection.set(section, [...(emptyBySection.get(section) ?? []), group]);
++  }
 +  const all: Outline[] = [];
    const settledGroups = threadGroups(settledThreads);
 +  const keyOf = (t: Thread) => scopedThreadKey(scopeThreadRef(t.environmentId, t.id));
@@ -3403,11 +3739,20 @@ index 2e6b6582..9cceca39 100644
 -      const id = `group:${section}:${groupId}`;
 -      const outline = {
 -        id,
--        group: members[0]!.group!,
-+    const groups = [...threadGroups(threads)].map(([groupId, members]) => {
-+      const group = members[0]!.group!;
-+      const segments = groupPathSegments(group.name);
-+      return { groupId, members, group, segments: segments.length ? segments : [group.name] };
++    const groups = [
++      ...[...threadGroups(threads)].map(([groupId, members]) => ({
++        groupId,
++        members: members as readonly Thread[],
+         group: members[0]!.group!,
++      })),
++      ...(emptyBySection.get(section) ?? []).map((group) => ({
++        groupId: group.id,
++        members: [] as readonly Thread[],
++        group,
++      })),
++    ].map((entry) => {
++      const segments = groupPathSegments(entry.group.name);
++      return { ...entry, segments: segments.length ? segments : [entry.group.name] };
 +    });
 +    // The first group at each path is the heading its children list under.
 +    const realByPath = new Map<string, (typeof groups)[number]>();
@@ -3451,6 +3796,7 @@ index 2e6b6582..9cceca39 100644
 +        segments,
 +        ancestors,
 +        hasChildren: childPaths.has(key),
++        empty: real !== undefined && real.members.length === 0,
 +      });
 +      byPath.set(key, outline);
 +      return outline;
@@ -3463,6 +3809,7 @@ index 2e6b6582..9cceca39 100644
 +      segments: readonly string[];
 +      ancestors: readonly Outline[];
 +      hasChildren: boolean;
++      empty: boolean;
 +    }): Outline => {
 +      const { group, members } = input;
 +      const keys = members.map(keyOf);
@@ -3495,6 +3842,7 @@ index 2e6b6582..9cceca39 100644
 +        virtual: input.virtual,
 +        ancestors: input.ancestors,
 +        hasChildren: input.hasChildren,
++        empty: input.empty,
        };
 -      for (const key of keys) result.set(key, outline);
 +      all.push(outline);
@@ -3503,6 +3851,8 @@ index 2e6b6582..9cceca39 100644
 +    for (const entry of groups) {
 +      // A second group with the same path as the first lists beside it, under the same parent.
 +      const first = realByPath.get(groupPathKey(entry.segments));
++      // An empty group whose path a thread group already has adds nothing.
++      if (first !== entry && entry.members.length === 0) continue;
 +      const outline =
 +        first === entry
 +          ? outlineFor(entry.segments)
@@ -3520,6 +3870,7 @@ index 2e6b6582..9cceca39 100644
 +                    ]
 +                  : [],
 +              hasChildren: false,
++              empty: false,
 +            });
 +      for (const member of entry.members) result.set(keyOf(member), outline);
      }
@@ -3529,7 +3880,16 @@ index 2e6b6582..9cceca39 100644
  }
  
  const COLLAPSED_GROUPS_KEY = "t3code:sidebar:collapsed-groups";
-@@ -161,16 +287,19 @@ export function useSidebarOutlines(input: {
+@@ -145,6 +306,8 @@ export function useSidebarOutlines(input: {
+   readonly threadKeys: readonly string[];
+   /** Every loaded settled thread, to tell a group the Settled page shows in part. */
+   readonly settledThreads: readonly Thread[];
++  /** Groups made in the sidebar that no thread is in yet. */
++  readonly emptyGroups: readonly ThreadGroup[];
+ }) {
+   const { routeKey, threadKeys } = input;
+   const [stored, setStored] = useLocalStorage(
+@@ -161,16 +324,20 @@ export function useSidebarOutlines(input: {
          : [...ids, key].slice(-MAX_COLLAPSED_GROUPS),
      );
    };
@@ -3539,6 +3899,7 @@ index 2e6b6582..9cceca39 100644
 +    new Set(stored),
 +    routeKey,
 +    input.settledThreads,
++    input.emptyGroups,
 +  );
    return {
 -    /** By thread key. */
@@ -3556,12 +3917,12 @@ index 2e6b6582..9cceca39 100644
      toggleGroup,
      // A collapsed group still shows the open thread's row, so settling it finds the thread after it.
      orderedThreadKeys: threadKeys.filter(
-@@ -196,13 +325,14 @@ export function SidebarThreadGroup(props: {
+@@ -196,13 +363,14 @@ export function SidebarThreadGroup(props: {
    snoozeNow: string;
    onSnooze: (choice: Pick<SnoozePreset, "snoozedUntil">) => void;
    onWake: () => void;
 -  onEdit: (action: "rename" | "dissolve") => void;
-+  onEdit: (action: "rename" | "dissolve" | "subgroup") => void;
++  onEdit: (action: "rename" | "dissolve" | "subgroup" | "delete") => void;
    /** Read when the menu opens: the projects and machines a new thread in the group can start in. */
    newThreadDestinations: () => readonly ThreadGroupDestination[];
    onNewThread: (projectRef: ScopedProjectRef) => void;
@@ -3573,7 +3934,7 @@ index 2e6b6582..9cceca39 100644
    const settled = section === "settled";
    const snoozed = section === "snoozed";
    // Pinning promotes snoozed and settled threads, so those sections do not offer it.
-@@ -210,19 +340,19 @@ export function SidebarThreadGroup(props: {
+@@ -210,19 +378,19 @@ export function SidebarThreadGroup(props: {
    const m = useMessages();
    const [presets, setPresets] = useState<readonly SnoozePreset[]>([]);
    const [destinations, setDestinations] = useState<readonly ThreadGroupDestination[]>([]);
@@ -3596,7 +3957,7 @@ index 2e6b6582..9cceca39 100644
    const pullRequestCount = members.filter(hasVisiblePullRequest).length;
    const pullRequestLabel = `${pullRequestCount}${props.outline.partial ? "+" : ""}`;
    const { listeners, node, setNodeRef, transform, transition, isDragging } = useSortable({
-@@ -234,6 +364,7 @@ export function SidebarThreadGroup(props: {
+@@ -234,6 +402,7 @@ export function SidebarThreadGroup(props: {
    const offset = dragging ? (transform?.y ?? 0) : null;
    // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes the lifted heading's offset to its member rows, so they move in the same frame
    useLayoutEffect(() => {
@@ -3604,7 +3965,7 @@ index 2e6b6582..9cceca39 100644
      const keys = new Set(
        members.map((t) => scopedThreadKey(scopeThreadRef(t.environmentId, t.id))),
      );
-@@ -245,7 +376,12 @@ export function SidebarThreadGroup(props: {
+@@ -245,7 +414,12 @@ export function SidebarThreadGroup(props: {
        if (offset === null) row.style.removeProperty(SIDEBAR_GROUP_DRAG_OFFSET);
        else row.style.setProperty(SIDEBAR_GROUP_DRAG_OFFSET, `${offset}px`);
      }
@@ -3618,7 +3979,7 @@ index 2e6b6582..9cceca39 100644
    return (
      <li
        ref={setNodeRef}
-@@ -254,7 +390,9 @@ export function SidebarThreadGroup(props: {
+@@ -254,7 +428,9 @@ export function SidebarThreadGroup(props: {
          "group/thread-group relative flex h-9 shrink-0 list-none items-center pt-1",
          dragging && "z-20 rounded-md bg-sidebar shadow-lg",
        )}
@@ -3628,7 +3989,7 @@ index 2e6b6582..9cceca39 100644
          transform: props.contextDrag ? undefined : CSS.Translate.toString(transform),
          transition,
          visibility: !dragging && transform?.scaleY === 0 ? "hidden" : undefined,
-@@ -281,7 +419,8 @@ export function SidebarThreadGroup(props: {
+@@ -281,7 +457,8 @@ export function SidebarThreadGroup(props: {
          type="button"
          data-sidebar-row={id}
          data-sidebar-parent={
@@ -3638,7 +3999,7 @@ index 2e6b6582..9cceca39 100644
          }
          aria-expanded={!collapsed}
          onClick={props.onToggle}
-@@ -296,8 +435,12 @@ export function SidebarThreadGroup(props: {
+@@ -296,8 +473,12 @@ export function SidebarThreadGroup(props: {
          <ChevronDownIcon
            className={cn("size-3 shrink-0 text-icon-muted", collapsed && "-rotate-90")}
          />
@@ -3653,16 +4014,16 @@ index 2e6b6582..9cceca39 100644
          </span>
          {dot ? (
            <span
-@@ -340,7 +483,7 @@ export function SidebarThreadGroup(props: {
+@@ -340,7 +521,7 @@ export function SidebarThreadGroup(props: {
              menuOpen && "not-any-pointer-coarse:opacity-0",
            )}
          >
 -          {members.length}
-+          {virtual ? null : members.length}
++          {virtual || members.length === 0 ? null : members.length}
            {props.outline.partial ? "+" : null}
          </span>
        </button>
-@@ -416,14 +559,21 @@ export function SidebarThreadGroup(props: {
+@@ -416,14 +597,21 @@ export function SidebarThreadGroup(props: {
                <T>New thread in group</T>
              </MenuItem>
            )}
@@ -3686,7 +4047,7 @@ index 2e6b6582..9cceca39 100644
              {settled ? <Undo2Icon /> : <CircleCheckIcon />}
              {settled ? <T>Reopen group</T> : <T>Settle group</T>}
            </MenuItem>
-@@ -447,6 +597,7 @@ export function SidebarThreadGroup(props: {
+@@ -447,6 +635,7 @@ export function SidebarThreadGroup(props: {
                    <MenuItem
                      key={preset.id}
                      onClick={() => {
@@ -3694,15 +4055,28 @@ index 2e6b6582..9cceca39 100644
                        const choice = pickSnoozePreset(
                          presets,
                          preset.id,
-@@ -478,7 +629,7 @@ export function SidebarThreadGroup(props: {
+@@ -478,10 +667,17 @@ export function SidebarThreadGroup(props: {
              <PencilIcon />
              <T>Rename group</T>
            </MenuItem>
 -          <MenuItem disabled={!props.canEdit} onClick={() => props.onEdit("dissolve")}>
-+          <MenuItem disabled={!props.canEdit || virtual} onClick={() => props.onEdit("dissolve")}>
-             <UngroupIcon />
-             <T>Ungroup threads</T>
-           </MenuItem>
+-            <UngroupIcon />
+-            <T>Ungroup threads</T>
+-          </MenuItem>
++          {props.outline.empty ? (
++            <MenuItem onClick={() => props.onEdit("delete")}>
++              <Trash2Icon />
++              <T>Delete group</T>
++            </MenuItem>
++          ) : (
++            <MenuItem disabled={!props.canEdit || virtual} onClick={() => props.onEdit("dissolve")}>
++              <UngroupIcon />
++              <T>Ungroup threads</T>
++            </MenuItem>
++          )}
+         </MenuPopup>
+       </Menu>
+     </li>
 diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
 index 7e908ea5..d041901b 100644
 --- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
@@ -3853,6 +4227,120 @@ index eda74bc6..617bf002 100644
                scopedThreadRefsEqual(nextDraftThread.promotedTo, existing.promotedTo);
              if (isUnchanged) {
                return state;
+diff --git a/apps/web/src/emptyThreadGroupStore.ts b/apps/web/src/emptyThreadGroupStore.ts
+new file mode 100644
+index 00000000..4a56175e
+--- /dev/null
++++ b/apps/web/src/emptyThreadGroupStore.ts
+@@ -0,0 +1,108 @@
++import {
++  GROUP_PATH_SEPARATOR,
++  groupPathSegments,
++  isGroupPathDescendant,
++} from "@t3tools/client-runtime/state/thread-groups";
++import { ScopedProjectRef, ThreadGroup } from "@t3tools/contracts";
++import * as Schema from "effect/Schema";
++import { create } from "zustand";
++import { createJSONStorage, persist } from "zustand/middleware";
++
++import { createMemoryStorage, resolveStorage } from "./lib/storage";
++
++/**
++ * Groups made in the sidebar that no thread is in yet (mod: nested groups). The server keeps a
++ * group only on its threads, so an empty group lives here, on this device, until a thread joins
++ * it. From then on the server's copy is the group and this entry is dropped.
++ */
++export interface EmptyThreadGroup {
++  readonly group: ThreadGroup;
++  /** The project a "New thread in group" starts in. Null when none was known. */
++  readonly projectRef: ScopedProjectRef | null;
++  readonly createdAt: string;
++}
++
++interface EmptyThreadGroupState {
++  groups: EmptyThreadGroup[];
++  add: (entry: EmptyThreadGroup) => void;
++  /** Drops the groups whose ids now have threads, or that were removed. */
++  remove: (ids: ReadonlySet<string>) => void;
++  /** Renames `from` and every empty group under it to `to`, keeping ids. */
++  renamePath: (input: { id: string; from: string; to: string }) => void;
++}
++
++const isGroup = Schema.is(ThreadGroup);
++const isProjectRef = Schema.is(ScopedProjectRef);
++const isEntry = (value: unknown): value is EmptyThreadGroup => {
++  const entry = value as EmptyThreadGroup | null;
++  return (
++    !!entry &&
++    isGroup(entry.group) &&
++    (entry.projectRef === null || isProjectRef(entry.projectRef)) &&
++    typeof entry.createdAt === "string"
++  );
++};
++
++export const useEmptyThreadGroups = create<EmptyThreadGroupState>()(
++  persist(
++    (set) => ({
++      groups: [],
++      add: (entry) =>
++        set((state) => ({
++          groups: [...state.groups.filter((g) => g.group.id !== entry.group.id), entry],
++        })),
++      remove: (ids) =>
++        set((state) => {
++          const groups = state.groups.filter((g) => !ids.has(g.group.id));
++          return groups.length === state.groups.length ? state : { groups };
++        }),
++      renamePath: ({ id, from, to }) =>
++        set((state) => {
++          const fromLength = groupPathSegments(from).length;
++          const target = groupPathSegments(to);
++          let changed = false;
++          const groups = state.groups.map((entry) => {
++            if (entry.group.id === id) {
++              changed = true;
++              return { ...entry, group: { id, name: to } };
++            }
++            if (!isGroupPathDescendant(entry.group.name, from)) return entry;
++            changed = true;
++            const rest = groupPathSegments(entry.group.name).slice(fromLength);
++            return {
++              ...entry,
++              group: {
++                id: entry.group.id,
++                name: [...target, ...rest].join(GROUP_PATH_SEPARATOR),
++              },
++            };
++          });
++          return changed ? { groups } : state;
++        }),
++    }),
++    {
++      name: "t3code:mod:empty-thread-groups",
++      storage: createJSONStorage(() => {
++        try {
++          return resolveStorage(typeof window !== "undefined" ? window.localStorage : undefined);
++        } catch {
++          return createMemoryStorage();
++        }
++      }),
++      version: 1,
++      migrate: (persisted) => {
++        const groups = (persisted as Partial<Pick<EmptyThreadGroupState, "groups">> | null)?.groups;
++        return { groups: Array.isArray(groups) ? groups.filter(isEntry) : [] };
++      },
++      partialize: ({ groups }) => ({ groups }),
++    },
++  ),
++);
++
++/** Empty groups that still have no thread, given every group threads are in. */
++export function pendingEmptyGroups(
++  entries: readonly EmptyThreadGroup[],
++  usedGroupIds: ReadonlySet<string>,
++): EmptyThreadGroup[] {
++  return entries.filter((entry) => !usedGroupIds.has(entry.group.id));
++}
 diff --git a/apps/web/src/hooks/useHandleNewThread.ts b/apps/web/src/hooks/useHandleNewThread.ts
 index 76cb8494..50637e44 100644
 --- a/apps/web/src/hooks/useHandleNewThread.ts
