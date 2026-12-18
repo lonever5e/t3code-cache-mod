@@ -240,7 +240,7 @@ function usePillPresentation(result: PromptCacheAdvisorResult | null): {
     case "working":
       return {
         label: gt`Cache live`,
-        dotClass: "bg-success animate-pulse",
+        dotClass: "bg-success",
         buttonClass: "text-muted-foreground hover:text-foreground",
         icon: "warm",
       };

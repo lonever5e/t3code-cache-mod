@@ -73,7 +73,7 @@ try {
     Copy-Item -Force (Join-Path $ModCheckoutPath $rel) (Join-Path $modSrcDir (Split-Path -Leaf $rel))
   }
   $patchPath = Join-Path $modSrcDir "t3code-$baseTag.patch"
-  git diff $baseTag --output="$patchPath" -- apps/web/
+  git diff $baseTag --output="$patchPath" -- apps/web/ packages/
 } finally {
   Pop-Location
 }
